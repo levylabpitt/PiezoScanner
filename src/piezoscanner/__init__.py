@@ -1,4 +1,4 @@
-"""FLEX PiezoScanner: piezo raster-scanner controller with a switchable
-hardware backend (Multichannel Lockin, nidaqstudio, or NI-DAQmx direct)."""
+"""PiezoScanner v2: piezo stage raster-scanning on NI DSA cards (PXIe-4461)
+driven directly through NI-DAQmx."""
 
-__version__ = "1.5.0"
+__version__ = "2.0.0"

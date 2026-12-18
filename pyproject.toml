@@ -4,31 +4,29 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "piezoscanner"
-version = "1.5.0"
-description = "FLEX PiezoScanner: PyQt6 controller and live raster-scan viewer for piezo scan stages, with a switchable Multichannel Lockin / nidaqstudio / NI-DAQmx backend."
+version = "2.0.0"
+description = "Piezo stage raster scanning, live AO/AI scope and Z stacks on NI DSA cards (PXIe-4461) via NI-DAQmx."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "Proprietary" }
 authors = [{ name = "Pubudu Wijesinghe", email = "pubudu.wijesinghe@levylab.org" }]
 dependencies = [
     "PyQt6>=6.6",
+    "pyqtgraph>=0.13.4",
     "numpy>=1.24",
-    "matplotlib>=3.7",
+    "h5py>=3.9",
     "PyYAML>=6.0",
+    "nidaqmx>=1.0",
 ]
 
-# Both hardware backends are internal packages distributed outside PyPI --
-# install whichever one(s) you need separately in the same environment.
-# Without either, the application still launches in Simulation Mode.
-#   - "lockin" backend:     flex (flex.inst.levylab.Lockin.Lockin)
-#   - "nidaqstudio" backend: nidaqstudio (talks to it over ZMQ -- the
-#      nidaqstudio *server* process, GUI or --api-only, runs separately
-#      and doesn't need to be on this machine or in this environment)
-#   - "nidaqmx" backend:     nidaqmx (pip install nidaqmx) plus NI's own
-#      NI-DAQmx driver -- only works on the PC the PXI chassis is in
+[project.optional-dependencies]
+dev = ["pytest>=8"]
 
 [project.scripts]
 piezoscanner = "piezoscanner.__main__:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

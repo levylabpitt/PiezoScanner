@@ -1,772 +1,586 @@
-"""Top-level window: wires the control panel, plot panel, background
-scan/quick-command workers, hardware connection, configuration, and
-settings persistence together."""
+"""Main window: wires the engine to the sidebar, image area, scope and focus."""
 
 from __future__ import annotations
 
 import json
 import os
 import time
-from dataclasses import asdict, replace as dc_replace
 
 import numpy as np
-from PyQt6.QtCore import QSettings, Qt, QThreadPool, QTimer
-from PyQt6.QtGui import QAction, QKeySequence
+from PyQt6.QtCore import QRectF, QSettings, Qt
+from PyQt6.QtGui import QAction, QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
-    QApplication,
-    QDialog,
-    QLabel,
-    QMainWindow,
-    QMessageBox,
-    QSplitter,
-    QStatusBar,
+    QApplication, QDockWidget, QFileDialog, QLabel, QMainWindow, QMessageBox, QWidget,
 )
 
-from ..core.backends import LockinBackend, NidaqBackend, NidaqmxBackend, ScannerBackend
-from ..core.config import AppConfig, load_config
-from ..core.profiles import ScannerProfile
-from ..core.scanner import PiezoScanner, ScanLineResult
-from ..core.simulated_daq import SimulatedDaq
+from .. import __version__
+from ..core import open_rig
+from ..core.config import config_path, load_config, save_config
+from ..core.engine import Engine, ScanOutcome
+from ..core.plans import PLANES, ScanSpec, SweepSpec, raster_seconds
+from ..core.storage import ScanFile, export_tsv, load_scan
 from . import theme
-from .config_dialog import ConfigDialog
-from .control_panel import ChannelSlot, ControlPanel
-from .find_surface_dialog import FindSurfaceDialog
-from .plot_panel import PlotPanel
-from .scan_worker import QuickCommand, ScanWorker
+from .bridge import EngineBridge
+from .config_dialog import HardwareDialog
+from .focus_view import FocusView
+from .image_view import ImageArea
+from .scope_view import ScopeView
+from .sidebar import Sidebar
 
-ORG_NAME = "LevyLab"
-APP_NAME = "PiezoScanner"
+STATE_TEXT = {"idle": "Idle", "moving": "Moving", "scanning": "Scanning", "line": "Live line",
+              "sweeping": "Z sweep", "fault": "Fault"}
+_windows: list = []   # keeps replacement windows alive across a hardware restart
 
 
-def _connect_backend(app_config: AppConfig) -> tuple[ScannerBackend, bool, str]:
-    """Connect to whichever backend the config selects.
+def _fmt_duration(s: float) -> str:
+    if not np.isfinite(s):
+        return "—"
+    s = int(round(s))
+    if s < 60:
+        return f"{s} s"
+    if s < 3600:
+        return f"{s // 60} min {s % 60:02d} s"
+    return f"{s // 3600} h {(s % 3600) // 60:02d} min"
 
-    Returns ``(backend, connected, label)``. If the selected backend can't
-    be reached, falls back to a simulated DAQ (shared by both backend
-    kinds, wrapped in a LockinBackend since that's the interface it
-    implements) so the app stays fully usable either way — ``connected``
-    and ``label`` tell the caller what was actually requested and whether
-    it's real or simulated.
-    """
-    if app_config.backend == "nidaqstudio":
-        try:
-            backend = NidaqBackend(
-                host=app_config.nidaq.host,
-                port=app_config.nidaq.port,
-                sample_rate=app_config.nidaq.sample_rate,
-            )
-            return backend, True, "nidaqstudio"
-        except Exception as exc:
-            print(f"nidaqstudio connection failed: {exc}. Running in Simulation Mode.")
-            return LockinBackend(SimulatedDaq()), False, "nidaqstudio (unreachable)"
 
-    if app_config.backend == "nidaqmx":
-        try:
-            backend = NidaqmxBackend(
-                app_config.nidaqmx.devices,
-                sample_rate=app_config.nidaqmx.sample_rate,
-                ao_range=app_config.nidaqmx.ao_range,
-                ai_range=app_config.nidaqmx.ai_range,
-                sync=app_config.nidaqmx.sync,
-            )
-            for line in backend.sync_report:
-                print(f"NI-DAQmx: {line}")
-            return backend, True, "NI-DAQmx"
-        except Exception as exc:
-            print(f"NI-DAQmx initialization failed: {exc}. Running in Simulation Mode.")
-            return LockinBackend(SimulatedDaq()), False, "NI-DAQmx (unreachable)"
+class _Profile:
+    """Adapter so scan lines can feed the scope's Profile mode."""
 
-    try:
-        from flex.inst.levylab.Lockin import Lockin
-
-        return LockinBackend(Lockin()), True, "Multichannel Lockin"
-    except Exception as exc:
-        print(f"Hardware initialization failed: {exc}. Running in Simulation Mode.")
-        return LockinBackend(SimulatedDaq()), False, "Multichannel Lockin (unreachable)"
+    def __init__(self, pixels, axis, axis_values):
+        self.pixels, self.axis, self.axis_values = pixels, axis, axis_values
 
 
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("FLEX PiezoScanner")
-        self.resize(1500, 900)
+        self.settings = QSettings()
+        self.dark = self.settings.value("dark", True, type=bool)
+        self.data_dir = self.settings.value(
+            "data_dir", os.path.join(os.path.expanduser("~"), "Documents", "PiezoScanner"))
+        self.config, cfg_error = load_config()
+        self._session: dict | None = None
+        self._shut = False
 
-        self.settings = QSettings(ORG_NAME, APP_NAME)
-        self.app_config, config_error = load_config()
-        self.backend, self.hardware_connected, self._backend_label = _connect_backend(self.app_config)
+        # -- hardware -----------------------------------------------------------------
+        self.rig, fallback = open_rig(self.config)
+        last = self.settings.value("position", "{}")
+        try:
+            last = json.loads(last) if isinstance(last, str) else {}
+        except ValueError:
+            last = {}
+        self.engine = Engine(self.rig, self.config, last)
+        self.cal = {a: self.config.profile(a).calibration_um_per_v for a in self.engine.axes}
+        self.limits = self.engine.limits
+        self.position = dict(self.engine.position)
 
-        self.worker: ScanWorker | None = None
-        self._active_config: dict | None = None
-        self._active_slots: list[ChannelSlot] = []
-        self._scan_start_time: float | None = None
-        self._dark_theme = True
+        # -- ui ---------------------------------------------------------------------------
+        self.setWindowTitle(f"PiezoScanner {__version__}")
+        QApplication.instance().setStyleSheet(theme.DARK_QSS if self.dark else theme.LIGHT_QSS)
+        travel = {a: (lo * self.cal[a], hi * self.cal[a]) for a, (lo, hi) in self.limits.items()}
+        self.sidebar = Sidebar(self.engine.axes, travel)
+        self.images = ImageArea(self.dark)
+        self.images.set_channels([i.name for i in self.engine.inputs])
+        self.setCentralWidget(self.images)
+        # Sidebar spans the full height; bottom docks sit under the image only.
+        self.setCorner(Qt.Corner.BottomLeftCorner, Qt.DockWidgetArea.LeftDockWidgetArea)
+        self.side_dock = QDockWidget("Controls", self)
+        self.side_dock.setObjectName("dock_controls")
+        self.side_dock.setWidget(self.sidebar)
+        self.side_dock.setTitleBarWidget(QWidget())
+        self.side_dock.setFeatures(QDockWidget.DockWidgetFeature.NoDockWidgetFeatures)
+        self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.side_dock)
 
-        # 3D scan bookkeeping
-        self._scan3d_folder: str | None = None
-        self._n_slices = 1
-        self._slices_saved = 0
-        self._lines_done = 0
-
-        self.control_panel = ControlPanel(
-            profiles=self.app_config.profiles,
-            z_available=self.app_config.outputs.z_enabled,
-        )
-        self.plot_panel = PlotPanel()
-
-        splitter = QSplitter(Qt.Orientation.Horizontal)
-        splitter.addWidget(self.control_panel)
-        splitter.addWidget(self.plot_panel)
-        splitter.setStretchFactor(0, 0)
-        splitter.setStretchFactor(1, 1)
-        splitter.setSizes([400, 1100])
-        self.setCentralWidget(splitter)
+        self.scope = ScopeView(self.engine.ring, self.engine.channel_names, self.engine.n_inputs,
+                               self.engine.fs, self.cal, self.dark)
+        self.scope_dock = self._dock("Scope", self.scope)
+        z_um = travel.get("z", (0.0, 1.0))
+        self.focus = FocusView([i.name for i in self.engine.inputs], z_um, self.dark)
+        self.focus_dock = self._dock("Focus", self.focus)
+        self.tabifyDockWidget(self.scope_dock, self.focus_dock)
+        self.scope_dock.raise_()
+        self.resizeDocks([self.scope_dock], [300], Qt.Orientation.Vertical)
+        if "z" not in self.engine.axes:
+            self.focus_dock.hide()
 
         self._build_menu()
-        self._build_status_bar()
-        self._wire_signals()
+        self._build_status()
+        self._wire()
+        self._restore()
 
-        self._elapsed_timer = QTimer(self)
-        self._elapsed_timer.setInterval(1000)
-        self._elapsed_timer.timeout.connect(self._update_elapsed)
+        self.bridge = EngineBridge(self.engine, self)
+        self._wire_bridge()
+        self.engine.start()
 
-        self._restore_settings()
-        self._update_hardware_status_label()
+        self._plane_changed(self.sidebar.plane)
+        if fallback:
+            self.statusBar().showMessage(f"Hardware unavailable → simulator: {fallback}", 15000)
+        if cfg_error:
+            QMessageBox.warning(self, "Configuration", cfg_error)
+        uncal = [a.upper() for a in self.engine.axes if not self.config.profile(a).calibrated]
+        if uncal:
+            self.lbl_warn.setText(f"⚠ uncalibrated: {', '.join(uncal)}")
 
-        if config_error:
-            QTimer.singleShot(0, lambda: QMessageBox.warning(self, "Configuration", config_error))
+    # ==================================================================================
+    # construction
+    # ==================================================================================
+    def _dock(self, title: str, widget: QWidget) -> QDockWidget:
+        d = QDockWidget(title, self)
+        d.setObjectName(f"dock_{title}")
+        d.setWidget(widget)
+        d.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetMovable
+                      | QDockWidget.DockWidgetFeature.DockWidgetFloatable
+                      | QDockWidget.DockWidgetFeature.DockWidgetClosable)
+        self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, d)
+        return d
 
-    # ------------------------------------------------------------------
-    # Menu / status bar
-    # ------------------------------------------------------------------
-    def _build_menu(self):
-        menu_bar = self.menuBar()
+    def _build_menu(self) -> None:
+        mb = self.menuBar()
+        m = mb.addMenu("&File")
+        for text, slot, key in (("Open scan…", self.open_scan, "Ctrl+O"),
+                                ("Export images (TSV)…", self.export_images, "Ctrl+E"),
+                                ("Data folder…", self.choose_data_dir, None)):
+            a = QAction(text, self)
+            if key:
+                a.setShortcut(QKeySequence(key))
+            a.triggered.connect(slot)
+            m.addAction(a)
+        m.addSeparator()
+        q = QAction("Quit", self)
+        q.setShortcut(QKeySequence("Ctrl+Q"))
+        q.triggered.connect(self.close)
+        m.addAction(q)
 
-        file_menu = menu_bar.addMenu("&File")
-        act_browse = QAction("Set Save Directory...", self)
-        act_browse.triggered.connect(self.control_panel.browse_directory)
-        file_menu.addAction(act_browse)
-        file_menu.addSeparator()
-        act_exit = QAction("Exit", self)
-        act_exit.triggered.connect(self.close)
-        file_menu.addAction(act_exit)
+        s = mb.addMenu("&Settings")
+        hw = QAction("Hardware…", self)
+        hw.triggered.connect(self.open_hardware)
+        s.addAction(hw)
+        dark = QAction("Dark theme", self, checkable=True)
+        dark.setChecked(self.dark)
+        dark.toggled.connect(self.set_dark)
+        s.addAction(dark)
+        cfg = QAction("Open config folder", self)
+        cfg.triggered.connect(lambda: os.startfile(os.path.dirname(config_path())))
+        s.addAction(cfg)
 
-        scan_menu = menu_bar.addMenu("&Scan")
-        self.act_scan_up = QAction("Scan Up", self)
-        self.act_scan_up.setShortcut(QKeySequence("Ctrl+Return"))
-        self.act_scan_up.triggered.connect(lambda: self.start_scan(False))
-        scan_menu.addAction(self.act_scan_up)
+        v = mb.addMenu("&View")
+        v.addAction(self.scope_dock.toggleViewAction())
+        v.addAction(self.focus_dock.toggleViewAction())
 
-        self.act_scan_down = QAction("Scan Down", self)
-        self.act_scan_down.setShortcut(QKeySequence("Ctrl+Shift+Return"))
-        self.act_scan_down.triggered.connect(lambda: self.start_scan(True))
-        scan_menu.addAction(self.act_scan_down)
+        h = mb.addMenu("&Help")
+        about = QAction("About", self)
+        about.triggered.connect(self.about)
+        h.addAction(about)
 
-        self.act_abort = QAction("Abort Scan", self)
-        self.act_abort.setShortcut(QKeySequence("Esc"))
-        self.act_abort.setEnabled(False)
-        self.act_abort.triggered.connect(self.abort_scan)
-        scan_menu.addAction(self.act_abort)
-
-        scan_menu.addSeparator()
-        act_center = QAction("Center Stage", self)
-        act_center.triggered.connect(self.center_stage)
-        scan_menu.addAction(act_center)
-
-        act_full = QAction("Reset to Full Range", self)
-        act_full.triggered.connect(self.full_range)
-        scan_menu.addAction(act_full)
-
-        scan_menu.addSeparator()
-        act_surface = QAction("Find Surface...", self)
-        act_surface.triggered.connect(self.open_find_surface)
-        scan_menu.addAction(act_surface)
-
-        settings_menu = menu_bar.addMenu("S&ettings")
-        act_config = QAction("Configure Hardware...", self)
-        act_config.setShortcut(QKeySequence("Ctrl+,"))
-        act_config.triggered.connect(self.open_config_dialog)
-        settings_menu.addAction(act_config)
-
-        view_menu = menu_bar.addMenu("&View")
-        self.act_dark_theme = QAction("Dark Theme", self)
-        self.act_dark_theme.setCheckable(True)
-        self.act_dark_theme.setChecked(True)
-        self.act_dark_theme.toggled.connect(self.set_dark_theme)
-        view_menu.addAction(self.act_dark_theme)
-
-        help_menu = menu_bar.addMenu("&Help")
-        act_about = QAction("About", self)
-        act_about.triggered.connect(self._show_about)
-        help_menu.addAction(act_about)
-
-    def _build_status_bar(self):
-        bar = QStatusBar()
-        self.setStatusBar(bar)
-
-        self.lbl_hw_status = QLabel()
-        bar.addPermanentWidget(self.lbl_hw_status)
-
-        self.lbl_position = QLabel("XY: —")
-        bar.addPermanentWidget(self.lbl_position)
-
-        self.lbl_z = QLabel("Z: —")
-        bar.addPermanentWidget(self.lbl_z)
-
-        self.lbl_elapsed = QLabel("")
-        bar.addPermanentWidget(self.lbl_elapsed)
-
-    def _update_hardware_status_label(self):
-        if self.hardware_connected:
-            self.lbl_hw_status.setText(f"● {self._backend_label} Connected")
-            self.lbl_hw_status.setStyleSheet("color: #3fb950; font-weight: 600;")
+    def _build_status(self) -> None:
+        sb = self.statusBar()
+        self.lbl_hw = QLabel()
+        self.lbl_state = QLabel("Idle")
+        self.lbl_cursor = QLabel()
+        self.lbl_cursor.setProperty("muted", True)
+        self.lbl_warn = QLabel()
+        self.lbl_warn.setStyleSheet("color: #f5a524;")
+        sb.addWidget(self.lbl_hw)
+        sb.addWidget(self.lbl_state)
+        sb.addWidget(self.lbl_warn)
+        sb.addPermanentWidget(self.lbl_cursor)
+        rate = f"{self.engine.fs / 1000:g} kS/s"
+        if self.rig.simulated:
+            self.lbl_hw.setText(f"●  SIMULATOR · {rate}")
+            self.lbl_hw.setStyleSheet("color: #f5a524; font-weight: 600;")
         else:
-            self.lbl_hw_status.setText(f"● Simulation Mode ({self._backend_label})")
-            self.lbl_hw_status.setStyleSheet("color: #d9a441; font-weight: 600;")
+            self.lbl_hw.setText(f"●  {' · '.join(self.rig.info[1:])} · {rate}")
+            self.lbl_hw.setStyleSheet("color: #30a46c; font-weight: 600;")
+        self.lbl_hw.setToolTip("\n".join(self.rig.info))
 
-    # ------------------------------------------------------------------
-    # Signal wiring
-    # ------------------------------------------------------------------
-    def _wire_signals(self):
-        cp = self.control_panel
-        cp.start_scan_requested.connect(self.start_scan)
-        cp.abort_scan_requested.connect(self.abort_scan)
-        cp.pause_toggled.connect(self._on_pause_toggled)
-        cp.center_stage_requested.connect(self.center_stage)
-        cp.full_range_requested.connect(self.full_range)
-        cp.move_to_requested.connect(self._move_to_voltage)
-        cp.channels_changed.connect(self._on_channels_changed)
-        cp.find_surface_requested.connect(self.open_find_surface)
+    def _wire(self) -> None:
+        sb = self.sidebar
+        sb.goto_requested.connect(lambda a, um: self.move({a: um}))
+        sb.jog_requested.connect(self.jog)
+        sb.center_requested.connect(self.center)
+        sb.full_requested.connect(self.full_range)
+        sb.params_changed.connect(self._params_changed)
+        sb.plane_changed.connect(self._plane_changed)
+        sb.start_requested.connect(self.start_scan)
+        sb.stop_requested.connect(self.engine.stop)
+        sb.line_toggled.connect(self.toggle_line)
+        self.images.region_edited.connect(self._region_from_image)
+        self.images.move_requested.connect(self._move_plane)
+        self.images.hovered.connect(self.lbl_cursor.setText)
+        self.focus.sweep_requested.connect(self.focus_sweep)
+        self.focus.goto_requested.connect(lambda z: self.move({"z": z}))
 
-        pp = self.plot_panel
-        pp.region_selected_um.connect(self._on_region_selected_um)
-        pp.move_requested_um.connect(self._on_move_requested_um)
+        QShortcut(QKeySequence("F5"), self, self.start_scan)
+        QShortcut(QKeySequence("Esc"), self, self.engine.stop)
+        for key, axis, sign in (("Ctrl+Left", "x", -1), ("Ctrl+Right", "x", 1),
+                                ("Ctrl+Down", "y", -1), ("Ctrl+Up", "y", 1),
+                                ("Ctrl+PgDown", "z", -1), ("Ctrl+PgUp", "z", 1)):
+            QShortcut(QKeySequence(key), self, lambda a=axis, s=sign: self.jog(a, s))
 
-    def _on_channels_changed(self):
-        self.plot_panel.sync_channels(self.control_panel.enabled_channel_slots())
+    def _wire_bridge(self) -> None:
+        b = self.bridge
+        b.state_changed.connect(self._state_changed)
+        b.position_changed.connect(self._position_changed)
+        b.lines_ready.connect(self._lines_ready)
+        b.slice_event.connect(self._slice_event)
+        b.progress.connect(self._progress)
+        b.profile.connect(self.scope.set_profile)
+        b.error.connect(self._error)
 
-    # ------------------------------------------------------------------
-    # Configuration
-    # ------------------------------------------------------------------
-    def open_config_dialog(self):
-        if self.worker is not None:
-            QMessageBox.warning(self, "Scan in Progress", "Finish or abort the scan before changing configuration.")
-            return
-        dialog = ConfigDialog(self.app_config, self)
-        if dialog.exec() == QDialog.DialogCode.Accepted and dialog.result_config is not None:
-            self.app_config = dialog.result_config
-            self._apply_config()
-            self.control_panel.set_status("Configuration saved")
+    # ==================================================================================
+    # units & geometry
+    # ==================================================================================
+    def _axes(self) -> tuple[str, str]:
+        return PLANES[self.sidebar.plane]
 
-    def _apply_config(self):
-        self.control_panel.set_profiles(self.app_config.profiles)
-        self.control_panel.set_z_available(self.app_config.outputs.z_enabled)
-        self._reconnect_backend()
+    def _region_um(self) -> QRectF:
+        s = self.sidebar
+        return QRectF(s.center_fast.value() - s.size_fast.value() / 2,
+                      s.center_slow.value() - s.size_slow.value() / 2,
+                      s.size_fast.value(), s.size_slow.value())
 
-    def _reconnect_backend(self):
-        old_backend = self.backend
-        self.backend, self.hardware_connected, self._backend_label = _connect_backend(self.app_config)
-        self._update_hardware_status_label()
-        old_backend.close()
+    def _travel_um(self, axis: str) -> tuple[float, float]:
+        lo, hi = self.limits[axis]
+        return lo * self.cal[axis], hi * self.cal[axis]
 
-    def _profile_for(self, name: str) -> ScannerProfile:
-        profile = self.app_config.profiles.get(name)
-        if profile is None:
-            profile = next(iter(self.app_config.profiles.values()))
-        return profile
+    def _clamped_region(self) -> QRectF:
+        """Region in µm, shrunk/shifted to fit inside the travel of both axes."""
+        fast, slow = self._axes()
+        r = self._region_um()
+        out = []
+        for ax, c, w in ((fast, r.center().x(), r.width()), (slow, r.center().y(), r.height())):
+            lo, hi = self._travel_um(ax)
+            w = min(w, hi - lo)
+            c = min(max(c, lo + w / 2), hi - w / 2)
+            out.append((c - w / 2, w))
+        return QRectF(out[0][0], out[1][0], out[0][1], out[1][1])
 
-    def _make_scanner(self, cfg: dict) -> PiezoScanner:
-        profile = self._profile_for(cfg["profile"])
-        # Apply the (possibly user-edited) calibration shown in the GUI
-        # without mutating the shared config.
-        profile = dc_replace(profile, calibration_um_per_v=cfg["calibration_um_per_v"])
-        return PiezoScanner(
-            backend=self.backend,
-            profile=profile,
-            fast_axis_channel=self.app_config.outputs.x_channel,
-            slow_axis_channel=self.app_config.outputs.y_channel,
-            initial_wait=cfg.get("initial_wait", 1.0),
+    def _spec(self) -> ScanSpec:
+        fast, slow = self._axes()
+        s = self.sidebar
+        r = self._clamped_region()
+        stack = s.stack_on.isChecked() and s.plane == "XY" and "z" in self.engine.axes
+        z_values: tuple[float, ...] = ()
+        if stack:
+            z_values = tuple(np.linspace(s.z_from.value(), s.z_to.value(), s.z_steps.value())
+                             / self.cal["z"])
+        return ScanSpec(
+            fast=fast, slow=slow,
+            fast_range=(r.left() / self.cal[fast], r.right() / self.cal[fast]),
+            slow_range=(r.top() / self.cal[slow], r.bottom() / self.cal[slow]),
+            n_fast=s.px_fast.value(), n_slow=s.px_slow.value(),
+            line_time=s.line_time.value() / 1e3, settle=s.settle.value() / 1e3,
+            overscan=s.overscan.value() / 100, slow_down=s.direction.currentIndex() == 1,
+            lag=s.lag.value() / 1e6,
+            stack_axis="z" if stack else None, stack_values=z_values,
         )
 
-    # ------------------------------------------------------------------
-    # Scan lifecycle
-    # ------------------------------------------------------------------
-    def start_scan(self, slow_axis_down: bool = False):
-        if self.worker is not None:
+    # ==================================================================================
+    # reactions
+    # ==================================================================================
+    def _plane_changed(self, plane: str) -> None:
+        fast, slow = PLANES[plane]
+        lo_f, hi_f = self._travel_um(fast)
+        lo_s, hi_s = self._travel_um(slow)
+        self.images.set_axes(fast, slow, QRectF(lo_f, lo_s, hi_f - lo_f, hi_s - lo_s))
+        self._params_changed()
+        self._position_changed(self.position)
+
+    def _params_changed(self) -> None:
+        r = self._clamped_region()
+        if r != self._region_um():
+            self.sidebar.set_region(r.center().x(), r.center().y(), r.width(), r.height())
             return
-
-        cfg = self.control_panel.get_scan_config()
-        cfg["slow_axis_down"] = slow_axis_down
-        outputs = self.app_config.outputs
-
-        if outputs.x_channel == 0 or outputs.y_channel == 0:
-            QMessageBox.warning(
-                self, "Outputs Not Configured",
-                "X and Y output channels must be set (Settings → Configure Hardware…).",
-            )
+        self.images.set_region(r)
+        spec = self._spec()
+        fs = self.engine.fs
+        samples = spec.line_time * fs / spec.n_fast
+        est = raster_seconds(spec, self.position, fs=fs, max_slew=self.config.motion.max_slew,
+                             limits=self.limits, z_settle=self.config.motion.z_settle)
+        px = (r.width() / spec.n_fast, r.height() / spec.n_slow)
+        if samples < 1:
+            self.sidebar.set_info(
+                f"Line too short: {spec.n_fast} px need ≥ {spec.n_fast / fs * 1e3:.2f} ms "
+                f"at {fs / 1000:g} kS/s.", ok=False)
             return
+        slices = f" · {spec.n_slices} slices" if spec.is_stack else ""
+        self.sidebar.set_info(
+            f"{px[0]:.3g} × {px[1]:.3g} µm/px · {int(samples)} samples/px{slices}\n"
+            f"≈ {_fmt_duration(est)}", ok=bool(np.isfinite(est)))
 
-        if cfg["x_min"] >= cfg["x_max"] or cfg["y_min"] >= cfg["y_max"]:
-            QMessageBox.warning(self, "Invalid Range", "Min must be less than Max for both X and Y.")
+    def _region_from_image(self, rect: QRectF) -> None:
+        self.sidebar.set_region(rect.center().x(), rect.center().y(), rect.width(), rect.height())
+
+    def _position_changed(self, pos: dict) -> None:
+        self.position = dict(pos)
+        um = {a: v * self.cal[a] for a, v in pos.items()}
+        self.sidebar.set_position(um, pos)
+        fast, slow = self._axes()
+        self.images.set_marker(um.get(fast), um.get(slow))
+
+    def _state_changed(self, state: str) -> None:
+        self.lbl_state.setText(STATE_TEXT.get(state, state))
+        self.sidebar.set_mode(state)
+        self.focus.set_busy(state != "idle")
+        self.images.set_region_editable(state != "scanning")
+        self.lbl_state.setStyleSheet("color: #e5484d;" if state == "fault" else "")
+
+    def _error(self, message: str) -> None:
+        self.statusBar().showMessage(message, 15000)
+
+    # ==================================================================================
+    # stage
+    # ==================================================================================
+    def move(self, targets_um: dict[str, float]) -> None:
+        if self.engine.state in ("scanning", "sweeping"):
             return
+        volts = {a: um / self.cal[a] for a, um in targets_um.items() if a in self.cal}
+        self.bridge.watch(self.engine.move(**volts), err=self._error)
 
-        profile = self._profile_for(cfg["profile"])
-        for value in (cfg["x_min"], cfg["x_max"], cfg["y_min"], cfg["y_max"]):
-            if value < profile.vmin or value > profile.vmax:
-                QMessageBox.warning(
-                    self, "Out of Range",
-                    f"{profile.name} safe range is {profile.vmin} to {profile.vmax} V.",
-                )
-                return
-
-        is_3d = cfg["mode"] == "3D"
-        z_values: list[float] | None = None
-        if is_3d:
-            if not outputs.z_enabled:
-                QMessageBox.warning(
-                    self, "No Z Output",
-                    "3D mode needs a Z output channel (Settings → Configure Hardware…).",
-                )
-                return
-            if cfg["z_min"] >= cfg["z_max"]:
-                QMessageBox.warning(self, "Invalid Range", "Z min must be less than Z max.")
-                return
-            for value in (cfg["z_min"], cfg["z_max"]):
-                if value < profile.vmin or value > profile.vmax:
-                    QMessageBox.warning(
-                        self, "Out of Range",
-                        f"{profile.name} safe range is {profile.vmin} to {profile.vmax} V.",
-                    )
-                    return
-            z_values = list(np.linspace(cfg["z_min"], cfg["z_max"], cfg["z_steps"]))
-
-        slots = self.control_panel.enabled_channel_slots()
-        if not slots:
-            QMessageBox.warning(self, "No Channels", "Add and enable at least one input channel before scanning.")
+    def jog(self, axis: str, sign: int) -> None:
+        if axis not in self.cal or self.engine.state == "scanning":
             return
-        channel_numbers = [slot.number for slot in slots]
-        if len(set(channel_numbers)) != len(channel_numbers):
-            QMessageBox.warning(self, "Duplicate Channels", "Each enabled channel needs a distinct AI channel number.")
+        step = self.sidebar.jog_step.value() * sign
+        self.move({axis: self.position[axis] * self.cal[axis] + step})
+
+    def center(self) -> None:
+        self.move({a: sum(self._travel_um(a)) / 2 for a in ("x", "y") if a in self.cal})
+
+    def _move_plane(self, fast_um: float, slow_um: float) -> None:
+        if self.engine.state == "scanning":
             return
+        fast, slow = self._axes()
+        self.move({fast: fast_um, slow: slow_um})
 
-        # 3D scans stream each slice to disk as it completes, so the target
-        # folder has to exist before the scan starts.
-        self._scan3d_folder = None
-        self._slices_saved = 0
-        if is_3d:
-            save_dir = self.control_panel.save_directory or os.getcwd()
-            folder = os.path.join(save_dir, time.strftime("3DScan_%Y%m%d_%H%M%S"))
-            try:
-                os.makedirs(folder, exist_ok=True)
-                self._write_3d_meta(folder, cfg, z_values)
-            except OSError as exc:
-                QMessageBox.critical(self, "Save Error", f"Could not create scan folder: {exc}")
-                return
-            self._scan3d_folder = folder
+    def full_range(self) -> None:
+        fast, slow = self._axes()
+        lo_f, hi_f = self._travel_um(fast)
+        lo_s, hi_s = self._travel_um(slow)
+        self.sidebar.set_region((lo_f + hi_f) / 2, (lo_s + hi_s) / 2, hi_f - lo_f, hi_s - lo_s)
 
-        scanner = self._make_scanner(cfg)
-
-        self._active_config = cfg
-        self._active_slots = slots
-        self._n_slices = len(z_values) if z_values else 1
-        self._lines_done = 0
-
-        cal = cfg["calibration_um_per_v"]
-        extent = (cfg["x_min"] * cal, cfg["x_max"] * cal, cfg["y_min"] * cal, cfg["y_max"] * cal)
-        z_range = (cfg["z_min"], cfg["z_max"]) if is_3d else None
-        self.plot_panel.reset_for_scan(slots, cfg["x_points"], cfg["y_points"], extent, z_range=z_range)
-
-        self.worker = ScanWorker(
-            scanner,
-            x_points=cfg["x_points"],
-            y_points=cfg["y_points"],
-            line_time=cfg["line_time"],
-            x_min=cfg["x_min"],
-            x_max=cfg["x_max"],
-            y_min=cfg["y_min"],
-            y_max=cfg["y_max"],
-            detector_channels=channel_numbers,
-            delay_samples=cfg["delay_samples"],
-            slow_axis_down=slow_axis_down,
-            z_values=z_values,
-            z_channel=outputs.z_channel,
-        )
-        self.worker.line_ready.connect(self._on_line_ready)
-        self.worker.slice_started.connect(self._on_slice_started)
-        self.worker.slice_completed.connect(self._on_slice_completed)
-        self.worker.progress_changed.connect(self.control_panel.set_progress)
-        self.worker.status_changed.connect(self.control_panel.set_status)
-        self.worker.finished_ok.connect(self._on_scan_finished)
-        self.worker.error_occurred.connect(self._on_scan_error)
-
-        self.control_panel.set_scanning_state(True)
-        self.act_scan_up.setEnabled(False)
-        self.act_scan_down.setEnabled(False)
-        self.act_abort.setEnabled(True)
-        self._scan_start_time = time.monotonic()
-        self._elapsed_timer.start()
-        self.worker.start()
-
-    def abort_scan(self):
-        if self.worker is not None:
-            self.worker.request_abort()
-            self.control_panel.set_status("Aborting...")
-
-    def _on_pause_toggled(self, paused: bool):
-        if self.worker is not None:
-            self.worker.set_paused(paused)
-
-    def _on_line_ready(self, slice_index: int, result: ScanLineResult):
-        for channel_number, pixels in result.pixels.items():
-            self.plot_panel.update_line(channel_number, result.row_index, pixels)
-
-        if self._active_config is not None:
-            self._lines_done += 1
-            total = self._n_slices * self._active_config["y_points"]
-            remaining = max(total - self._lines_done, 0)
-            eta_s = remaining * self._active_config["line_time"]
-            self.control_panel.set_eta(f"ETA: {self._format_duration(eta_s)}")
-
-    def _on_slice_started(self, slice_index: int, z_value: float):
-        self.plot_panel.clear_current_images()
-        self.plot_panel.set_slice_info(
-            f"Slice {slice_index + 1}/{self._n_slices} — Z = {z_value:.3f} V"
-        )
-        self.lbl_z.setText(f"Z: {z_value:.3f} V")
-
-    def _on_slice_completed(self, slice_index: int, z_value: float):
-        folder = self._scan3d_folder
-        if folder is not None:
-            try:
-                for slot in self._active_slots:
-                    view = self.plot_panel.channel_views().get(slot.number)
-                    if view is None or view.image_data is None:
-                        continue
-                    safe_label = "".join(c if c.isalnum() else "_" for c in slot.label)
-                    fname = f"slice{slice_index:03d}_Z{z_value:.4f}V_AI{slot.number}_{safe_label}.txt"
-                    np.savetxt(
-                        os.path.join(folder, fname), view.image_data, delimiter="\t",
-                        header=f"{slot.label} (AI{slot.number}) at Z = {z_value:.6f} V — tab separated Volts",
-                    )
-                self._slices_saved += 1
-            except OSError as exc:
-                self.control_panel.set_status(f"Slice save failed: {exc}")
-
-        self.plot_panel.add_slice(z_value)
-
-    def _on_scan_finished(self, completed: bool):
-        self._elapsed_timer.stop()
-        self._scan_start_time = None
-        self.control_panel.set_scanning_state(False)
-        self.act_scan_up.setEnabled(True)
-        self.act_scan_down.setEnabled(True)
-        self.act_abort.setEnabled(False)
-        self.control_panel.set_eta("")
-
-        if self.worker is not None:
-            self.worker.wait()
-        self.worker = None
-
-        if self._scan3d_folder is not None:
-            folder = self._scan3d_folder
-            self._scan3d_folder = None
-            try:
-                with open(os.path.join(folder, "meta.txt"), "a", encoding="utf-8") as fh:
-                    fh.write(f"slices_completed: {self._slices_saved}\n")
-                    fh.write(f"finished: {'complete' if completed else 'aborted'}\n")
-            except OSError:
-                pass
-
-            state = "complete" if completed else "stopped"
-            self.control_panel.set_status(f"3D scan {state} — {self._slices_saved} slice(s) saved")
-            if self._slices_saved > 0:
-                QMessageBox.information(
-                    self, "3D Scan Saved",
-                    f"{self._slices_saved} slice(s) saved to:\n{folder}",
-                )
+    # ==================================================================================
+    # scanning
+    # ==================================================================================
+    def start_scan(self) -> None:
+        if self.engine.state == "scanning":
             return
-
-        has_data = any(
-            view.image_data is not None and np.any(~np.isnan(view.image_data))
-            for view in self.plot_panel.channel_views().values()
-        )
-        if has_data:
-            self.control_panel.set_status("Saving data..." if completed else "Stopped — saving partial data...")
-            self._save_scan_data()
-            self.control_panel.set_status("Complete & saved" if completed else "Stopped (partial data saved)")
+        spec = self._spec()
+        names = [i.name for i in self.engine.inputs]
+        if [v.name for v in self.images.views] != names:
+            self.images.set_channels(names)
+            self._plane_changed(self.sidebar.plane)
+        stack = np.full((len(names), spec.n_slices, spec.n_slow, spec.n_fast), np.nan, dtype=np.float32)
+        path = os.path.join(self.data_dir, time.strftime("Scan_%Y%m%d_%H%M%S.h5"))
+        try:
+            sfile = ScanFile(path, spec, names, calibration=self.cal, sample_rate=self.engine.fs,
+                             extra={"position_before_v": self.position,
+                                    "converter_delay_samples": self.engine.delay,
+                                    "daq": self.rig.info, "sync_report": self.engine.report,
+                                    "inputs": [vars(i) for i in self.engine.inputs],
+                                    "profiles": {a: vars(self.config.profile(a)) for a in self.cal}})
+        except Exception as exc:  # noqa: BLE001 - never lose a scan over the file
+            sfile = None
+            self.statusBar().showMessage(f"Not saving: {exc}", 15000)
+        if spec.is_stack:
+            labels = [f"Z = {z * self.cal['z']:.3f} µm" for z in spec.stack_values]
         else:
-            self.control_panel.set_status("Complete" if completed else "Stopped")
+            labels = [""]
+        self.images.begin(stack, self._clamped_region(), labels)
+        fast = spec.fast
+        lo, hi = spec.fast_range
+        self._session = {"spec": spec, "stack": stack, "file": sfile, "t0": time.monotonic(),
+                         "last_slice": 0, "saved": set(),
+                         "xs": lo + (hi - lo) * (np.arange(spec.n_fast) + 0.5) / spec.n_fast}
+        self.sidebar.progress.setValue(0)
+        self.bridge.watch(self.engine.scan(spec), ok=self._scan_done, err=self._scan_failed)
 
-    def _on_scan_error(self, message: str):
-        QMessageBox.critical(self, "Scan Error", message)
+    def _lines_ready(self, lines: list) -> None:
+        s = self._session
+        if s is None:
+            return
+        for e in lines:
+            s["stack"][:, e.slice, e.row, :] = e.pixels
+            s["last_slice"] = e.slice
+        self.images.mark_dirty(lines[-1].slice)
+        self.scope.set_profile(_Profile(lines[-1].pixels, s["spec"].fast, s["xs"]))
 
-    # ------------------------------------------------------------------
-    # Save / export
-    # ------------------------------------------------------------------
-    def _meta_lines(self, cfg: dict, timestamp: str) -> list[str]:
-        profile = self._profile_for(cfg["profile"])
-        outputs = self.app_config.outputs
-        cal = cfg["calibration_um_per_v"]
-        lines = [
-            f"timestamp: {timestamp}",
-            f"mode: {cfg['mode']}",
-            f"profile: {cfg['profile']} (safe range {profile.vmin} to {profile.vmax} V)",
-            f"calibration_um_per_v: {cal}",
-            f"x_range_v: {cfg['x_min']} to {cfg['x_max']}",
-            f"y_range_v: {cfg['y_min']} to {cfg['y_max']}",
-            f"x_range_um: {cfg['x_min'] * cal:.4f} to {cfg['x_max'] * cal:.4f}",
-            f"y_range_um: {cfg['y_min'] * cal:.4f} to {cfg['y_max'] * cal:.4f}",
-            f"points: {cfg['x_points']} x {cfg['y_points']}",
-            f"slow_axis_direction: {'down (y_max -> y_min)' if cfg.get('slow_axis_down') else 'up (y_min -> y_max)'}",
-            f"line_time_s: {cfg['line_time']}",
-            f"initial_wait_s: {cfg.get('initial_wait', 1.0)}",
-            f"lag_delay_samples: {cfg['delay_samples']}",
-            f"x_output_channel: {outputs.x_channel}",
-            f"y_output_channel: {outputs.y_channel}",
-        ]
-        if cfg["mode"] == "3D":
-            lines += [
-                f"z_output_channel: {outputs.z_channel}",
-                f"z_range_v: {cfg['z_min']} to {cfg['z_max']}",
-                f"z_steps: {cfg['z_steps']}",
-            ]
-        return lines
+    def _slice_event(self, e) -> None:
+        s = self._session
+        if s is None or not e.done:
+            return
+        if s["file"] is not None:
+            s["file"].write_slice(e.slice, s["stack"][:, e.slice])
+        s["saved"].add(e.slice)
 
-    def _write_3d_meta(self, folder: str, cfg: dict, z_values: list[float]) -> None:
-        timestamp = time.strftime("%Y%m%d_%H%M%S")
-        lines = self._meta_lines(cfg, timestamp)
-        lines.append("z_values_v: " + ", ".join(f"{z:.4f}" for z in z_values))
-        with open(os.path.join(folder, "meta.txt"), "w", encoding="utf-8") as fh:
-            fh.write("\n".join(lines) + "\n")
+    def _progress(self, frac: float) -> None:
+        s = self._session
+        if s is None:
+            return
+        self.sidebar.progress.setValue(int(frac * 1000))
+        if s and frac > 0:
+            el = time.monotonic() - s["t0"]
+            self.sidebar.eta.setText(f"{frac * 100:.0f} % · {_fmt_duration(el * (1 - frac) / frac)} left")
 
-    def _save_scan_data(self):
-        save_dir = self.control_panel.save_directory or os.getcwd()
+    def _finish_session(self, completed: bool) -> str:
+        s, self._session = self._session, None
+        if s is None:
+            return ""
+        f = s["file"]
+        if f is not None:
+            if s["last_slice"] not in s["saved"]:
+                f.write_slice(s["last_slice"], s["stack"][:, s["last_slice"]])
+            f.close(completed)
+        self.sidebar.eta.setText("")
+        self.sidebar.progress.setValue(0)
+        return f.path if f is not None else ""
+
+    def _scan_done(self, outcome: ScanOutcome) -> None:
+        path = self._finish_session(outcome.completed)
+        state = "Scan complete" if outcome.completed else f"Scan stopped ({outcome.lines} lines)"
+        self.statusBar().showMessage(f"{state} — {path}" if path else state, 20000)
+
+    def _scan_failed(self, message: str) -> None:
+        self._finish_session(False)
+        QMessageBox.warning(self, "Scan", message)
+
+    def toggle_line(self, on: bool) -> None:
+        if not on:
+            self.engine.stop()
+            return
+        spec = self._spec()
+        self.scope_dock.show()
+        self.scope_dock.raise_()
+        self.scope.mode.setCurrentText("Profile")
+        self.bridge.watch(self.engine.line(spec), err=self._error)
+
+    def focus_sweep(self, z_from: float, z_to: float, seconds: float) -> None:
+        if "z" not in self.cal:
+            return
+        n = int(min(1000, max(16, seconds * self.engine.fs // 8)))
+        spec = SweepSpec("z", z_from / self.cal["z"], z_to / self.cal["z"], n, seconds)
+        self.bridge.watch(
+            self.engine.sweep(spec),
+            ok=lambda r: self.focus.show_result(r[0] * self.cal["z"], r[1]),
+            err=self._error)
+
+    # ==================================================================================
+    # files
+    # ==================================================================================
+    def open_scan(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "Open scan", self.data_dir, "Scans (*.h5)")
+        if not path:
+            return
         try:
-            os.makedirs(save_dir, exist_ok=True)
-        except OSError as exc:
-            QMessageBox.critical(self, "Save Error", f"Could not create save directory: {exc}")
+            d = load_scan(path)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, "Open scan", str(exc))
             return
+        spec: ScanSpec = d["spec"]
+        cal = d["calibration"]
+        self.images.set_channels(d["names"])
+        plane = next((p for p, ax in PLANES.items() if ax == (spec.fast, spec.slow)), "XY")
+        self.sidebar.set_plane(plane)
+        self._plane_changed(plane)
+        cf, cs = cal.get(spec.fast, 1.0), cal.get(spec.slow, 1.0)
+        rect = QRectF(spec.fast_range[0] * cf, spec.slow_range[0] * cs,
+                      (spec.fast_range[1] - spec.fast_range[0]) * cf,
+                      (spec.slow_range[1] - spec.slow_range[0]) * cs)
+        labels = ([f"Z = {z * cal.get('z', 1.0):.3f} µm" for z in d["stack_values"]]
+                  if d["stack_values"] is not None else [""])
+        self.images.begin(d["images"], rect, labels)
+        self.statusBar().showMessage(f"Opened {os.path.basename(path)} ({d['created']})"
+                                     + ("" if d["completed"] else " — incomplete"), 10000)
 
-        timestamp = time.strftime("%Y%m%d_%H%M%S")
-        cfg = self._active_config
-
-        try:
-            meta_path = os.path.join(save_dir, f"scan_{timestamp}_meta.txt")
-            with open(meta_path, "w", encoding="utf-8") as fh:
-                fh.write("\n".join(self._meta_lines(cfg, timestamp)) + "\n")
-
-            saved_files = [os.path.basename(meta_path)]
-            for slot in self._active_slots:
-                view = self.plot_panel.channel_views().get(slot.number)
-                if view is None or view.image_data is None:
-                    continue
-                safe_label = "".join(c if c.isalnum() else "_" for c in slot.label)
-
-                txt_path = os.path.join(save_dir, f"scan_{timestamp}_AI{slot.number}_{safe_label}.txt")
-                np.savetxt(
-                    txt_path, view.image_data, delimiter="\t",
-                    header=f"{slot.label} (AI{slot.number}) - tab separated Volts, NaN = not acquired",
-                )
-
-                png_path = os.path.join(save_dir, f"scan_{timestamp}_AI{slot.number}_{safe_label}.png")
-                view.figure.savefig(png_path, facecolor=view.figure.get_facecolor())
-
-                saved_files += [os.path.basename(txt_path), os.path.basename(png_path)]
-
-            QMessageBox.information(self, "Scan Saved", "Saved:\n" + "\n".join(saved_files))
-        except OSError as exc:
-            QMessageBox.critical(self, "Save Error", f"Failed to save scan data: {exc}")
-
-    # ------------------------------------------------------------------
-    # Stage positioning (center / full range / jog / click-to-move)
-    # ------------------------------------------------------------------
-    def center_stage(self):
-        profile = self._profile_for(self.control_panel.current_profile_name())
-        mid = (profile.vmin + profile.vmax) / 2.0
-        self._move_to_voltage(mid, mid)
-
-    def full_range(self):
-        profile = self._profile_for(self.control_panel.current_profile_name())
-        self.control_panel.set_full_range(profile.vmin, profile.vmax)
-        self.control_panel.set_status("Reset to full range")
-
-    def _move_to_voltage(self, x_v: float, y_v: float):
-        # Single chokepoint for every hardware-motion path (center stage,
-        # jog, click-to-move, and the menu actions that bypass disabled
-        # widgets) — never move the stage while a scan owns the DAQ.
-        if self.control_panel.is_scanning():
-            QMessageBox.warning(self, "Scan in Progress", "Cannot move the stage while a scan is running.")
+    def export_images(self) -> None:
+        st = self.images.stack
+        if st is None:
             return
-
-        outputs = self.app_config.outputs
-        if outputs.x_channel == 0 or outputs.y_channel == 0:
-            QMessageBox.warning(
-                self, "Outputs Not Configured",
-                "X and Y output channels must be set (Settings → Configure Hardware…).",
-            )
+        base, _ = QFileDialog.getSaveFileName(self, "Export base name",
+                                              os.path.join(self.data_dir, "image"), "TSV (*.tsv)")
+        if not base:
             return
+        base = base[:-4] if base.lower().endswith(".tsv") else base
+        k = self.images.slice
+        for i, v in enumerate(self.images.views):
+            export_tsv(f"{base}_{v.name}.tsv", st[i, k],
+                       header=f"{v.name} — rows: slow axis low→high, columns: fast axis, volts")
+        self.statusBar().showMessage(f"Exported {len(self.images.views)} image(s)", 8000)
 
-        cfg = self.control_panel.get_scan_config()
-        profile = self._profile_for(cfg["profile"])
-        x_v = profile.clip_voltage(x_v)
-        y_v = profile.clip_voltage(y_v)
+    def choose_data_dir(self) -> None:
+        d = QFileDialog.getExistingDirectory(self, "Data folder", self.data_dir)
+        if d:
+            self.data_dir = d
+            self.settings.setValue("data_dir", d)
 
-        self.control_panel.set_status(f"Moving to X={x_v:.3f} V, Y={y_v:.3f} V...")
-
-        def _do_move():
-            self.backend.set_dc(outputs.x_channel, x_v)
-            self.backend.set_dc(outputs.y_channel, y_v)
-            return x_v, y_v
-
-        command = QuickCommand(_do_move)
-        command.signals.result.connect(self._on_move_done)
-        command.signals.error.connect(self._on_move_error)
-        QThreadPool.globalInstance().start(command)
-
-    def _on_move_done(self, result):
-        x_v, y_v = result
-        cal = self.control_panel.get_scan_config()["calibration_um_per_v"]
-        self.lbl_position.setText(f"XY: {x_v:.3f}, {y_v:.3f} V ({x_v * cal:.2f}, {y_v * cal:.2f} μm)")
-        self.control_panel.set_status(f"Positioned at X={x_v:.3f} V, Y={y_v:.3f} V")
-
-    def _on_move_error(self, message: str):
-        QMessageBox.critical(self, "Stage Error", f"Failed to move stage: {message}")
-        self.control_panel.set_status("Move failed")
-
-    def _on_region_selected_um(self, x1_um: float, x2_um: float, y1_um: float, y2_um: float):
-        if self.control_panel.is_scanning():
+    # ==================================================================================
+    # settings
+    # ==================================================================================
+    def open_hardware(self) -> None:
+        if self.engine.busy:
+            QMessageBox.information(self, "Hardware", "Stop the running operation first.")
             return
-        cfg = self.control_panel.get_scan_config()
-        profile = self._profile_for(cfg["profile"])
-        cal = cfg["calibration_um_per_v"]
+        dlg = HardwareDialog(self.config, self)
+        if dlg.exec():
+            save_config(dlg.result_config())
+            self._shutdown()
+            new = MainWindow()
+            _windows.append(new)
+            new.show()
+            self.close()
 
-        x1_v = profile.clip_voltage(x1_um / cal)
-        x2_v = profile.clip_voltage(x2_um / cal)
-        y1_v = profile.clip_voltage(y1_um / cal)
-        y2_v = profile.clip_voltage(y2_um / cal)
+    def set_dark(self, dark: bool) -> None:
+        self.dark = dark
+        QApplication.instance().setStyleSheet(theme.DARK_QSS if dark else theme.LIGHT_QSS)
+        self.images.set_theme(dark)
+        self.scope.set_theme(dark)
+        self.focus.set_theme(dark)
 
-        answer = QMessageBox.question(
-            self, "Update Scan Range",
-            "Set the scan window to the selected region?\n\n"
-            f"X: {x1_v:.3f} to {x2_v:.3f} V  ({x1_um:.2f} to {x2_um:.2f} μm)\n"
-            f"Y: {y1_v:.3f} to {y2_v:.3f} V  ({y1_um:.2f} to {y2_um:.2f} μm)",
-        )
-        if answer == QMessageBox.StandardButton.Yes:
-            self.control_panel.set_range(x1_v, x2_v, y1_v, y2_v)
+    def about(self) -> None:
+        QMessageBox.about(self, "PiezoScanner",
+                          f"<b>PiezoScanner {__version__}</b><br>Piezo stage raster scanning on "
+                          f"NI DSA cards via NI-DAQmx.<br><br>" + "<br>".join(self.rig.info + self.engine.report))
 
-    def _on_move_requested_um(self, x_um: float, y_um: float):
-        if self.control_panel.is_scanning():
+    def _restore(self) -> None:
+        geo = self.settings.value("geometry")
+        if geo is not None:
+            self.restoreGeometry(geo)
+        else:
+            self.resize(1500, 950)
+        st = self.settings.value("window_state")
+        if st is not None:
+            self.restoreState(st)
+        for key, target in (("sidebar", self.sidebar), ("scope", self.scope)):
+            raw = self.settings.value(key)
+            if raw:
+                try:
+                    target.restore(json.loads(raw))
+                except ValueError:
+                    pass
+        self.images.set_cmap_name(self.settings.value("cmap", "gray"))
+
+    def _save(self) -> None:
+        self.settings.setValue("geometry", self.saveGeometry())
+        self.settings.setValue("window_state", self.saveState())
+        self.settings.setValue("sidebar", json.dumps(self.sidebar.state()))
+        self.settings.setValue("scope", json.dumps(self.scope.state()))
+        self.settings.setValue("cmap", self.images.cmap.currentText())
+        self.settings.setValue("dark", self.dark)
+        self.settings.setValue("position", json.dumps(self.engine.position))
+
+    def _shutdown(self) -> None:
+        if self._shut:
             return
-        cal = self.control_panel.get_scan_config()["calibration_um_per_v"]
-        self._move_to_voltage(x_um / cal, y_um / cal)
+        self._shut = True
+        self._save()
+        self.engine.stop()
+        self.bridge.stop()
+        self.engine.shutdown()
+        self._finish_session(False)
 
-    # ------------------------------------------------------------------
-    # Find surface
-    # ------------------------------------------------------------------
-    def open_find_surface(self):
-        if self.worker is not None:
-            QMessageBox.warning(self, "Scan in Progress", "Finish or abort the scan before using Find Surface.")
-            return
-        outputs = self.app_config.outputs
-        if not outputs.z_enabled:
-            QMessageBox.information(
-                self, "No Z Output",
-                "Find Surface needs a Z output channel.\nSet one under Settings → Configure Hardware…",
-            )
-            return
-
-        cfg = self.control_panel.get_scan_config()
-        scanner = self._make_scanner(cfg)
-        dialog = FindSurfaceDialog(scanner, outputs.z_channel, self._dark_theme, self)
-        dialog.z_moved.connect(self._on_z_moved)
-        dialog.exec()
-
-    def _on_z_moved(self, z_value: float):
-        self.lbl_z.setText(f"Z: {z_value:.3f} V")
-        self.control_panel.set_status(f"Z parked at {z_value:.3f} V")
-
-    # ------------------------------------------------------------------
-    # Misc
-    # ------------------------------------------------------------------
-    def _update_elapsed(self):
-        if self._scan_start_time is None:
-            return
-        elapsed = time.monotonic() - self._scan_start_time
-        self.lbl_elapsed.setText(f"Elapsed: {self._format_duration(elapsed)}")
-
-    @staticmethod
-    def _format_duration(seconds: float) -> str:
-        seconds = max(int(seconds), 0)
-        minutes, secs = divmod(seconds, 60)
-        return f"{minutes:02d}:{secs:02d}"
-
-    def set_dark_theme(self, dark: bool):
-        self._dark_theme = dark
-        app = QApplication.instance()
-        if app is not None:
-            app.setStyleSheet(theme.DARK_QSS if dark else theme.LIGHT_QSS)
-        self.plot_panel.set_theme(dark)
-
-    def _show_about(self):
-        QMessageBox.about(
-            self, "About FLEX PiezoScanner",
-            "FLEX PiezoScanner\n\n"
-            "Piezo raster-scan controller with a switchable hardware backend "
-            "(Multichannel Lockin, nidaqstudio, or NI-DAQmx direct).\n\n"
-            f"Backend: {self._backend_label} "
-            f"({'connected' if self.hardware_connected else 'simulated'})",
-        )
-
-    # ------------------------------------------------------------------
-    # Settings persistence
-    # ------------------------------------------------------------------
-    def _restore_settings(self):
-        geometry = self.settings.value("window/geometry")
-        if geometry is not None:
-            self.restoreGeometry(geometry)
-
-        dark = self.settings.value("theme/dark", True, type=bool)
-        self.act_dark_theme.setChecked(dark)
-        self.set_dark_theme(dark)
-
-        save_dir = self.settings.value("save/directory", "", type=str)
-        if save_dir:
-            self.control_panel.set_save_directory(save_dir)
-
-        scan_cfg_json = self.settings.value("scan/config", "", type=str)
-        if scan_cfg_json:
-            try:
-                self.control_panel.set_scan_config(json.loads(scan_cfg_json))
-            except (ValueError, TypeError):
-                pass
-
-        channels_json = self.settings.value("channels/slots", "", type=str)
-        if channels_json:
-            try:
-                slots = [ChannelSlot(**item) for item in json.loads(channels_json)]
-                if slots:
-                    self.control_panel.restore_channels(slots)
-            except (ValueError, TypeError, KeyError):
-                pass
-
-        self._on_channels_changed()
-
-    def _save_settings(self):
-        self.settings.setValue("window/geometry", self.saveGeometry())
-        self.settings.setValue("theme/dark", self._dark_theme)
-        self.settings.setValue("save/directory", self.control_panel.save_directory)
-        self.settings.setValue("scan/config", json.dumps(self.control_panel.get_scan_config()))
-        slots = [asdict(slot) for slot in self.control_panel.channel_slots()]
-        self.settings.setValue("channels/slots", json.dumps(slots))
-
-    def closeEvent(self, event):
-        if self.worker is not None:
-            answer = QMessageBox.question(self, "Scan in Progress", "A scan is currently running. Abort and exit?")
-            if answer != QMessageBox.StandardButton.Yes:
+    def closeEvent(self, event) -> None:
+        if self.engine.state == "scanning" and not self._shut:
+            r = QMessageBox.question(self, "Quit", "A scan is running. Stop it and quit?")
+            if r != QMessageBox.StandardButton.Yes:
                 event.ignore()
                 return
-            self.worker.request_abort()
-            self.worker.wait(5000)
-
-        self._save_settings()
-        self.backend.close()
-        event.accept()
+        self._shutdown()
+        super().closeEvent(event)

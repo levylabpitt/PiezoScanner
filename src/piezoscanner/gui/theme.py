@@ -1,6 +1,5 @@
-"""Modern flat theme for the scanner GUI: a Qt stylesheet plus matching
-matplotlib figure colors, so plots don't look like a different app bolted
-onto the controls."""
+"""Flat theme for the scanner GUI: a Qt stylesheet plus matching pyqtgraph
+colours, so plots look like part of the app rather than bolted on."""
 
 from __future__ import annotations
 
@@ -187,6 +186,42 @@ def _build_qss(*, bg, panel, panel_alt, border, text, text_muted) -> str:
         border-radius: 7px;
     }}
 
+    QLabel[section="true"] {{
+        color: {text_muted};
+        font-size: 9pt;
+        font-weight: 600;
+        letter-spacing: 1px;
+        padding-top: 8px;
+    }}
+    QLabel[readout="true"] {{
+        font-family: "Cascadia Mono", "Consolas", monospace;
+        font-size: 12pt;
+    }}
+    QLabel[big="true"] {{
+        font-family: "Cascadia Mono", "Consolas", monospace;
+        font-size: 20pt;
+        font-weight: 600;
+    }}
+    QWidget#pane {{ background: {bg}; }}
+    QFrame#sidebar {{ background: {panel}; border-right: 1px solid {border}; }}
+    QFrame[hline="true"] {{ background: {border}; max-height: 1px; border: none; }}
+    QToolButton {{
+        background: {panel_alt};
+        border: 1px solid {border};
+        border-radius: 5px;
+        padding: 3px 6px;
+    }}
+    QToolButton:hover {{ border: 1px solid {ACCENT}; }}
+    QToolButton:checked {{ background: {ACCENT}; border-color: {ACCENT}; color: white; }}
+    QDockWidget {{ titlebar-close-icon: none; }}
+    QDockWidget::title {{
+        background: {panel};
+        padding: 5px 8px;
+        border-bottom: 1px solid {border};
+    }}
+    QTableWidget {{ background: {panel_alt}; gridline-color: {border}; border: 1px solid {border}; }}
+    QHeaderView::section {{ background: {panel}; border: none; padding: 4px; color: {text_muted}; }}
+
     QToolTip {{
         background: {panel_alt};
         color: {text};
@@ -207,47 +242,24 @@ LIGHT_QSS = _build_qss(
 )
 
 
-def matplotlib_colors(dark: bool) -> dict:
-    """Colors to apply to a Figure/Axes so plots match the active theme."""
+# Trace colours: inputs bright and distinct, commanded outputs muted.
+INPUT_COLORS = ("#4cc9f0", "#ff7aa2", "#ffd166", "#06d6a0")
+OUTPUT_COLORS = ("#b8bec6", "#8d949c", "#6c737b")
+
+
+def plot_colors(dark: bool) -> dict:
     if dark:
-        return dict(
-            figure_bg=_DARK_PANEL,
-            axes_bg=_DARK_PANEL,
-            text=_DARK_TEXT,
-            grid=_DARK_BORDER,
-        )
-    return dict(
-        figure_bg=_LIGHT_PANEL,
-        axes_bg=_LIGHT_PANEL,
-        text=_LIGHT_TEXT,
-        grid=_LIGHT_BORDER,
-    )
+        return dict(bg=_DARK_PANEL, fg=_DARK_TEXT_MUTED, grid=_DARK_BORDER, text=_DARK_TEXT)
+    return dict(bg=_LIGHT_PANEL, fg=_LIGHT_TEXT_MUTED, grid=_LIGHT_BORDER, text=_LIGHT_TEXT)
 
 
-def style_figure(fig, ax, dark: bool, cbar=None) -> None:
-    """Apply theme colors to a matplotlib Figure/Axes (and optionally a
-    Colorbar) pair in place."""
-    colors = matplotlib_colors(dark)
-    fig.patch.set_facecolor(colors["figure_bg"])
-    ax.set_facecolor(colors["axes_bg"])
-    ax.tick_params(colors=colors["text"])
-    ax.xaxis.label.set_color(colors["text"])
-    ax.yaxis.label.set_color(colors["text"])
-    ax.title.set_color(colors["text"])
-    for spine in ax.spines.values():
-        spine.set_color(colors["grid"])
+def style_plot(widget, plot_item, dark: bool) -> None:
+    """Theme a pyqtgraph GraphicsView/PlotWidget and its PlotItem in place."""
+    import pyqtgraph as pg
 
-    if cbar is not None:
-        cbar.ax.yaxis.label.set_color(colors["text"])
-        cbar.ax.tick_params(colors=colors["text"])
-        cbar.outline.set_edgecolor(colors["grid"])
-
-
-def style_axes3d(ax, dark: bool) -> None:
-    """Apply theme colors to a mplot3d Axes3D in place."""
-    colors = matplotlib_colors(dark)
-    ax.set_facecolor((0, 0, 0, 0))
-    for axis in (ax.xaxis, ax.yaxis, ax.zaxis):
-        axis.label.set_color(colors["text"])
-        axis.set_pane_color((0, 0, 0, 0))
-    ax.tick_params(colors=colors["text"])
+    c = plot_colors(dark)
+    widget.setBackground(c["bg"])
+    for name in ("left", "bottom", "right", "top"):
+        ax = plot_item.getAxis(name)
+        ax.setPen(pg.mkPen(c["grid"]))
+        ax.setTextPen(pg.mkPen(c["fg"]))
