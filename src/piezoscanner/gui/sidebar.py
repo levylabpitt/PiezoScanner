@@ -49,7 +49,7 @@ class Sidebar(QFrame):
     center_requested = pyqtSignal()
     params_changed = pyqtSignal()
     plane_changed = pyqtSignal(str)
-    start_requested = pyqtSignal()
+    start_requested = pyqtSignal(bool)            # slow axis down?
     stop_requested = pyqtSignal()
     line_toggled = pyqtSignal(bool)
     full_requested = pyqtSignal()
@@ -62,6 +62,8 @@ class Sidebar(QFrame):
         self.setObjectName("sidebar")
         self.axes = [a for a in axes if a in ("x", "y", "z")]
         self._busy = False
+        self._down = False
+        self._ok = True
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -154,6 +156,30 @@ class Sidebar(QFrame):
         plane_row.addWidget(btn_full)
         lay.addLayout(plane_row)
 
+        mode_row = QHBoxLayout()
+        self.mode_group = QButtonGroup(self)
+        self.mode_buttons: dict[str, QToolButton] = {}
+        for key, text, tip in (
+                ("raster", "Raster", "Acquire on the forward sweep only, smooth flyback between "
+                                     "lines. Robust: the lag only shifts the whole image."),
+                ("meander", "Meander", "Acquire forward and back (serpentine), about 2× faster. "
+                                       "Tune Advanced → Lag until alternate lines line up."),
+                ("step", "Step", "Step and scan: move to each pixel, settle, integrate for the "
+                                 "dwell time. Slow, but no motion blur and no lag.")):
+            b = QToolButton()
+            b.setText(text)
+            b.setCheckable(True)
+            b.setToolTip(tip)
+            b.setProperty("mode", key)
+            self.mode_group.addButton(b)
+            self.mode_buttons[key] = b
+            mode_row.addWidget(b)
+        self.mode_buttons["raster"].setChecked(True)
+        self._mode = "raster"
+        self.mode_group.buttonClicked.connect(lambda b: self._mode_clicked(b.property("mode")))
+        mode_row.addStretch(1)
+        lay.addLayout(mode_row)
+
         g = QGridLayout()
         g.setHorizontalSpacing(8)
         self.lbl_fast, self.lbl_slow = QLabel("X"), QLabel("Y")
@@ -183,7 +209,8 @@ class Sidebar(QFrame):
         self.lbl_angle = QLabel("Angle")
         g.addWidget(self.lbl_angle, 4, 0)
         g.addWidget(self.angle, 4, 1)
-        g.addWidget(QLabel("Line"), 5, 0)
+        self.lbl_line = QLabel("Line")
+        g.addWidget(self.lbl_line, 5, 0)
         g.addWidget(self.line_time, 5, 1, 1, 2)
         g.setColumnStretch(1, 1)
         g.setColumnStretch(2, 1)
@@ -206,9 +233,6 @@ class Sidebar(QFrame):
         self.lag = _dspin(-5000, 5000, 0, dec=0, suffix=" µs", step=10)
         self.lag.setToolTip("Residual mechanical lag of the stage behind the command. Converter "
                             "delays are already removed; tune until features line up.")
-        self.direction = QComboBox()
-        self.direction.addItems(["Up", "Down"])
-        self.direction.setToolTip("Slow-axis direction. The image orientation is the same either way.")
         self.flyback = _dspin(0, 100_000, 0, dec=0, suffix=" V/s", step=10)
         self.flyback.setSpecialValueText("auto")
         self.flyback.setToolTip("Peak slew of the flyback. auto = the configured max slew. "
@@ -217,12 +241,12 @@ class Sidebar(QFrame):
         self.follow.setToolTip("XY scans: Z tracks the fitted surface plane (Locate panel) so a "
                                "tilted sample stays in focus. Z at the scan centre = current Z.")
         self.follow.setEnabled(False)
-        for r, (lab, w) in enumerate((("Settle", self.settle), ("Overscan", self.overscan),
-                                      ("Lag", self.lag), ("Slow axis", self.direction),
-                                      ("Flyback", self.flyback))):
-            ga.addWidget(QLabel(lab), r, 0)
+        self.lbl_settle = QLabel("Settle")
+        for r, (lab, w) in enumerate(((self.lbl_settle, self.settle), ("Overscan", self.overscan),
+                                      ("Lag", self.lag), ("Flyback", self.flyback))):
+            ga.addWidget(lab if isinstance(lab, QLabel) else QLabel(lab), r, 0)
             ga.addWidget(w, r, 1)
-        ga.addWidget(self.follow, 5, 0, 1, 2)
+        ga.addWidget(self.follow, 4, 0, 1, 2)
         self._toggle_adv(False)
         lay.addWidget(self.adv)
 
@@ -259,10 +283,16 @@ class Sidebar(QFrame):
         rl = QVBoxLayout(run)
         rl.setContentsMargins(12, 8, 12, 12)
         row = QHBoxLayout()
-        self.btn_start = QPushButton("Start scan")
+        self.btn_start = QPushButton("▲  Scan up")
         self.btn_start.setObjectName("primaryAction")
-        self.btn_start.setToolTip("Start (F5) · Stop (Esc)")
-        self.btn_start.clicked.connect(self._start_clicked)
+        self.btn_start.setToolTip("Scan from the bottom of the region up (F5 repeats the last "
+                                  "direction) · Stop (Esc)")
+        self.btn_start.clicked.connect(lambda: self._start_clicked(False))
+        self.btn_down = QPushButton("▼  Scan down")
+        self.btn_down.setObjectName("primaryAction")
+        self.btn_down.setToolTip("Scan from the top of the region down. The image orientation is "
+                                 "the same either way.")
+        self.btn_down.clicked.connect(lambda: self._start_clicked(True))
         self.btn_line = QToolButton()
         self.btn_line.setText("Live line")
         self.btn_line.setCheckable(True)
@@ -270,6 +300,7 @@ class Sidebar(QFrame):
                                  "watch it in Scope → Profile")
         self.btn_line.toggled.connect(self.line_toggled)
         row.addWidget(self.btn_start, 1)
+        row.addWidget(self.btn_down, 1)
         row.addWidget(self.btn_line)
         rl.addLayout(row)
         self.progress = QProgressBar()
@@ -288,7 +319,6 @@ class Sidebar(QFrame):
             w.valueChanged.connect(self._changed)
         for w in (self.px_fast, self.px_slow, self.z_steps):
             w.valueChanged.connect(self._changed)
-        self.direction.currentIndexChanged.connect(self._changed)
         self.stack_on.toggled.connect(self._changed)
         self.follow.toggled.connect(self._changed)
         self._update_plane_widgets()
@@ -330,11 +360,40 @@ class Sidebar(QFrame):
     def _changed(self, *_) -> None:
         self.params_changed.emit()
 
-    def _start_clicked(self) -> None:
+    def _start_clicked(self, down: bool) -> None:
         if self._busy:
             self.stop_requested.emit()
         else:
-            self.start_requested.emit()
+            self._down = down
+            self.start_requested.emit(down)
+
+    @property
+    def last_down(self) -> bool:
+        return self._down
+
+    def _mode_clicked(self, mode: str) -> None:
+        if mode == self._mode:
+            return
+        line_ms = self._line_ms()
+        self._mode = mode
+        self._show_line_ms(line_ms)
+        self.params_changed.emit()
+
+    def _line_ms(self) -> float:
+        v = self.line_time.value()
+        return v * self.px_fast.value() if self._mode == "step" else v
+
+    def _show_line_ms(self, line_ms: float) -> None:
+        step = self._mode == "step"
+        self.lbl_line.setText("Dwell" if step else "Line")
+        self.lbl_settle.setText("Settle / px" if step else "Settle")
+        self.line_time.setToolTip("Integration time at each pixel" if step
+                                  else "Duration of the acquired part of each line")
+        self.line_time.blockSignals(True)
+        self.line_time.setDecimals(3 if step else 1)
+        self.line_time.setMinimum(0.001 if step else 0.1)
+        self.line_time.setValue(line_ms / self.px_fast.value() if step else line_ms)
+        self.line_time.blockSignals(False)
 
     # -- units ---------------------------------------------------------------------------------------
     def set_formats(self, fmt: dict[str, tuple[str, int, float, float]], plane_axes: tuple[str, str],
@@ -364,9 +423,9 @@ class Sidebar(QFrame):
             "center": (self.center_fast.value(), self.center_slow.value()),
             "size": (self.size_fast.value(), self.size_slow.value()),
             "angle": self.angle.value(), "pixels": (self.px_fast.value(), self.px_slow.value()),
-            "line_ms": self.line_time.value(), "settle_ms": self.settle.value(),
+            "line_ms": self._line_ms(), "settle_ms": self.settle.value(),
             "overscan_pct": self.overscan.value(), "lag_us": self.lag.value(),
-            "down": self.direction.currentIndex() == 1, "flyback": self.flyback.value(),
+            "down": self._down, "mode": self._mode, "flyback": self.flyback.value(),
             "follow": self.follow.isChecked(), "stack": self.stack_on.isChecked(),
             "z": (self.z_from.value(), self.z_to.value()), "z_steps": self.z_steps.value(),
         }
@@ -374,7 +433,7 @@ class Sidebar(QFrame):
     def set_values(self, v: dict) -> None:
         pairs = ((self.center_fast, v["center"][0]), (self.center_slow, v["center"][1]),
                  (self.size_fast, v["size"][0]), (self.size_slow, v["size"][1]),
-                 (self.angle, v["angle"]), (self.line_time, v["line_ms"]),
+                 (self.angle, v["angle"]),
                  (self.settle, v["settle_ms"]), (self.overscan, v["overscan_pct"]),
                  (self.lag, v["lag_us"]), (self.flyback, v["flyback"]),
                  (self.z_from, v["z"][0]), (self.z_to, v["z"][1]),
@@ -384,12 +443,16 @@ class Sidebar(QFrame):
             w.blockSignals(True)
             w.setValue(val)
             w.blockSignals(False)
-        for w in (self.direction, self.follow, self.stack_on):
+        self._down = bool(v["down"])
+        mode = v.get("mode", "raster")
+        self._mode = mode if mode in self.mode_buttons else "raster"
+        self.mode_buttons[self._mode].setChecked(True)
+        self._show_line_ms(v["line_ms"])
+        for w in (self.follow, self.stack_on):
             w.blockSignals(True)
-        self.direction.setCurrentIndex(1 if v["down"] else 0)
         self.follow.setChecked(bool(v["follow"]) and self.follow.isEnabled())
         self.stack_on.setChecked(bool(v["stack"]))
-        for w in (self.direction, self.follow, self.stack_on):
+        for w in (self.follow, self.stack_on):
             w.blockSignals(False)
         self._stack_toggled(self.stack_on.isChecked())
         self.params_changed.emit()
@@ -432,11 +495,15 @@ class Sidebar(QFrame):
         line = state == "line"
         other = state in ("sweeping", "optimizing", "generating")
         self._busy = scanning
-        self.btn_start.setText("Stop" if scanning else "Start scan")
+        self.btn_start.setText("■  Stop" if scanning else "▲  Scan up")
         self.btn_start.setObjectName("dangerAction" if scanning else "primaryAction")
         self.btn_start.style().unpolish(self.btn_start)
         self.btn_start.style().polish(self.btn_start)
         self.btn_start.setEnabled(not (line or other))
+        self.btn_down.setVisible(not scanning)
+        self.btn_down.setEnabled(not (line or other) and self._ok)
+        for b in self.mode_buttons.values():
+            b.setDisabled(scanning)
         self.btn_line.blockSignals(True)
         self.btn_line.setChecked(line)
         self.btn_line.blockSignals(False)
@@ -449,7 +516,9 @@ class Sidebar(QFrame):
     def set_info(self, text: str, ok: bool = True) -> None:
         self.info.setText(text)
         self.info.setStyleSheet("" if ok else "color: #e5484d;")
+        self._ok = ok
         self.btn_start.setEnabled(ok or self._busy)
+        self.btn_down.setEnabled(ok and not self._busy)
 
     def ui_state(self) -> dict:
         return {"jog": self.jog_step.value(), "adv": self.btn_adv.isChecked()}

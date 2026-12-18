@@ -1,8 +1,16 @@
 """Live image area: one pane per enabled input, in display units.
 
 Each pane overlays the stage's full travel (outline), the scan region (a
-draggable, resizable, rotatable box: the scan settings follow it) and the
-current stage position (crosshair). Double-click moves the stage there.
+draggable, resizable box: the scan settings follow it) and the current stage
+position (crosshair). Double-click moves the stage there.
+
+Mouse: drag on empty space draws a new region (Shift or Ctrl: square), Alt-drag
+along a feature sets the scan angle to it, middle-drag pans, wheel zooms.
+
+With a scan angle the *view* turns with the scan (the scan frame, X′/Y′), so
+the region and the image are always upright rectangles and the travel outline
+is what appears rotated -- the way scanning-probe software presents rotated
+scans.
 
 Geometry is a :class:`Frame`: the display coordinates of the image's origin
 corner and of the ends of its fast and slow edges. That one description
@@ -18,7 +26,7 @@ from dataclasses import dataclass
 import numpy as np
 import pyqtgraph as pg
 from PyQt6.QtCore import QPointF, QRectF, Qt, pyqtSignal
-from PyQt6.QtGui import QTransform
+from PyQt6.QtGui import QPolygonF, QTransform
 from PyQt6.QtWidgets import (
     QComboBox, QGridLayout, QHBoxLayout, QLabel, QSlider, QToolButton, QVBoxLayout, QWidget,
 )
@@ -88,8 +96,51 @@ class Frame:
         return QRectF(min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys))
 
 
+_SQUARE = Qt.KeyboardModifier.ShiftModifier | Qt.KeyboardModifier.ControlModifier
+
+
+class _RegionROI(pg.ROI):
+    """Scan region box: Shift or Ctrl while resizing keeps it square (instead
+    of pyqtgraph's Ctrl = snap to whole units)."""
+
+    def movePoint(self, handle, pos, modifiers=None, finish=True, coords="parent"):
+        mods = modifiers if modifiers is not None else Qt.KeyboardModifier.NoModifier
+        square = bool(mods & _SQUARE)
+        if square:
+            mods = Qt.KeyboardModifier.NoModifier
+        super().movePoint(handle, pos, mods, finish=finish and not square, coords=coords)
+        h = self.handles[self.indexOfHandle(handle)]
+        if square and h["type"] == "s":
+            c = h["center"]
+            size, p = self.size(), self.pos()
+            ax, ay = p.x() + c[0] * size.x(), p.y() + c[1] * size.y()   # fixed corner
+            m = max(abs(size.x()), abs(size.y()))
+            w, hh = math.copysign(m, size.x()), math.copysign(m, size.y())
+            self.setSize((w, hh), update=False, finish=False)
+            self.setPos((ax - c[0] * w, ay - c[1] * hh), update=True, finish=finish)
+
+
+class _DrawViewBox(pg.ViewBox):
+    """Left-drag on empty space draws (handled by the owner); other buttons
+    keep pyqtgraph's pan (middle) and zoom (right)."""
+
+    def __init__(self, owner: "ChannelImage"):
+        super().__init__()
+        self.owner = owner
+
+    def mouseDragEvent(self, ev, axis=None):
+        if ev.button() == Qt.MouseButton.LeftButton and axis is None and self.owner.drawing:
+            ev.accept()
+            self.owner.drag(self.mapSceneToView(ev.buttonDownScenePos()),
+                            self.mapSceneToView(ev.scenePos()), ev.modifiers(),
+                            ev.isFinish())
+        else:
+            super().mouseDragEvent(ev, axis)
+
+
 class ChannelImage(QWidget):
     region_edited = pyqtSignal(float, float, float, float, float)   # cx, cy, w, h, angle (display)
+    align_requested = pyqtSignal(float)                             # fast-axis angle (display, deg)
     move_requested = pyqtSignal(float, float)
     hovered = pyqtSignal(str)
 
@@ -102,13 +153,19 @@ class ChannelImage(QWidget):
         self._inv: QTransform | None = None
         self._units = ("", "")
         self._quiet = False
-        self._rotatable = True
+        self.drawing = True
+        self._view = QTransform()          # display -> view (scan frame)
+        self._view_inv = QTransform()
+        self._view_angle = 0.0
+        self._travel_rect = QRectF(0, 0, 1, 1)
+        self._region: Frame | None = None
+        self._marker: tuple[float, float] | None = None
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         self.glw = pg.GraphicsLayoutWidget()
         lay.addWidget(self.glw)
-        self.plot = self.glw.addPlot()
+        self.plot = self.glw.addPlot(viewBox=_DrawViewBox(self))
         self.plot.setAspectLocked(True)
         self.plot.setMenuEnabled(False)
         self.plot.hideButtons()
@@ -121,17 +178,25 @@ class ChannelImage(QWidget):
         self.hist.sigLevelChangeFinished.connect(self._user_levels)
         self.glw.addItem(self.hist)
 
-        self.travel = pg.QtWidgets.QGraphicsRectItem(0, 0, 1, 1)
+        self.travel = pg.QtWidgets.QGraphicsPolygonItem()
         self.travel.setZValue(-10)
         self.plot.addItem(self.travel)
 
         pen = pg.mkPen(theme.ACCENT, width=1.5, style=Qt.PenStyle.DashLine)
-        self.roi = pg.ROI([0, 0], [1, 1], pen=pen, hoverPen=pg.mkPen(theme.ACCENT_HOVER, width=2),
-                          handlePen=pg.mkPen(theme.ACCENT), movable=True, rotatable=False)
+        self.roi = _RegionROI([0, 0], [1, 1], pen=pen,
+                              hoverPen=pg.mkPen(theme.ACCENT_HOVER, width=2),
+                              handlePen=pg.mkPen(theme.ACCENT), movable=True, rotatable=False)
         for corner, anchor in (((0, 0), (1, 1)), ((1, 1), (0, 0)), ((0, 1), (1, 0)), ((1, 0), (0, 1))):
             self.roi.addScaleHandle(corner, anchor)
-        self._rot_handle = self.roi.addRotateHandle([1, 0.5], [0.5, 0.5])
         self.roi.setZValue(20)
+        self._rubber = pg.QtWidgets.QGraphicsRectItem()
+        self._rubber.setPen(pg.mkPen(theme.ACCENT_HOVER, width=1.5, style=Qt.PenStyle.DashLine))
+        self._rubber.setZValue(25)
+        self._rubber.setVisible(False)
+        self.plot.addItem(self._rubber)
+        self._align = pg.PlotDataItem(pen=pg.mkPen("#f5a524", width=2))
+        self._align.setZValue(25)
+        self.plot.addItem(self._align)
         self.roi.sigRegionChangeFinished.connect(self._roi_done)
         self.plot.addItem(self.roi)
 
@@ -162,16 +227,84 @@ class ChannelImage(QWidget):
         self.plot.setLabel("left", slow_label)
         self._units = units
         self.plot.setAspectLocked(lock_aspect)
-        self.travel.setRect(travel)
+        self._travel_rect = travel
+        self._place_travel()
         span = max(travel.width(), travel.height())
         self.plot.setLimits(maxXRange=4 * span, maxYRange=4 * span,
                             minXRange=span * 1e-4, minYRange=span * 1e-4)
         if refit:
-            self.plot.setRange(travel, padding=0.02)
+            self.fit_travel()
 
-    def set_rotatable(self, on: bool) -> None:
-        self._rotatable = on
-        self._rot_handle.setVisible(on and self.roi.translatable)
+    def fit_travel(self) -> None:
+        self.plot.setRange(self.travel.polygon().boundingRect(), padding=0.02)
+
+    # -- scan frame view ----------------------------------------------------------
+    def set_view(self, angle: float, pivot: QPointF) -> None:
+        """Turn the view by ``-angle`` about ``pivot`` (display units), so a scan
+        at ``angle`` shows upright."""
+        self._view_angle = angle
+        self._view = QTransform().translate(pivot.x(), pivot.y()).rotate(-angle) \
+            .translate(-pivot.x(), -pivot.y())
+        self._view_inv = self._view.inverted()[0]
+        self._place_travel()
+        if self._data is not None:
+            self._place_image()
+        if self._region is not None:
+            self.set_region(self._region)
+        if self._marker is not None:
+            self.set_marker(*self._marker)
+
+    def to_view(self, x: float, y: float) -> QPointF:
+        return self._view.map(QPointF(x, y))
+
+    def to_display(self, p: QPointF) -> QPointF:
+        return self._view_inv.map(p)
+
+    def view_frame(self, f: Frame) -> Frame:
+        def m(pt):
+            q = self._view.map(QPointF(*pt))
+            return (q.x(), q.y())
+        return Frame(m(f.o), m(f.ex), m(f.ey))
+
+    def _place_travel(self) -> None:
+        self.travel.setPolygon(self._view.map(QPolygonF(self._travel_rect)))
+
+    def _place_image(self) -> None:
+        d = self._data
+        tr = self._frame.transform(d.shape[1], d.shape[0]) * self._view
+        self.img.setTransform(tr)
+        inv, ok = tr.inverted()
+        self._inv = inv if ok else None
+
+    # -- drawing --------------------------------------------------------------------
+    def drag(self, p0: QPointF, p1: QPointF, mods, finish: bool) -> None:
+        uf, us = self._units
+        if mods & Qt.KeyboardModifier.AltModifier:
+            self._rubber.setVisible(False)
+            self._align.setData([p0.x(), p1.x()], [p0.y(), p1.y()])
+            ang = math.degrees(math.atan2(p1.y() - p0.y(), p1.x() - p0.x()))
+            ang = (ang + 90) % 180 - 90          # a feature has no direction
+            self.hovered.emit(f"align fast axis to {ang + self._view_angle:+.2f}°")
+            if finish:
+                self._align.setData([], [])
+                if math.hypot(p1.x() - p0.x(), p1.y() - p0.y()) > 1e-3 * self._span():
+                    self.align_requested.emit(ang + self._view_angle)
+            return
+        self._align.setData([], [])
+        dx, dy = p1.x() - p0.x(), p1.y() - p0.y()
+        if mods & _SQUARE:
+            m = max(abs(dx), abs(dy))
+            dx, dy = math.copysign(m, dx), math.copysign(m, dy)
+        r = QRectF(p0, QPointF(p0.x() + dx, p0.y() + dy)).normalized()
+        self._rubber.setRect(r)
+        self._rubber.setVisible(not finish)
+        self.hovered.emit(f"{r.width():.4g} {uf} × {r.height():.4g} {us}")
+        if finish and min(r.width(), r.height()) > 2e-3 * self._span():
+            c = self.to_display(r.center())
+            self.region_edited.emit(c.x(), c.y(), r.width(), r.height(), self._view_angle)
+
+    def _span(self) -> float:
+        return max(self._travel_rect.width(), self._travel_rect.height(), 1e-12)
 
     # -- data --------------------------------------------------------------------
     def set_image(self, data: np.ndarray, frame: Frame) -> None:
@@ -187,10 +320,7 @@ class ChannelImage(QWidget):
             self.hist.setLevels(*levels)
         else:
             self.img.setImage(data, autoLevels=False)
-        tr = frame.transform(data.shape[1], data.shape[0])
-        self.img.setTransform(tr)
-        inv, ok = tr.inverted()
-        self._inv = inv if ok else None
+        self._place_image()
         self._quiet = False
 
     def clear(self) -> None:
@@ -209,23 +339,28 @@ class ChannelImage(QWidget):
 
     # -- overlays ----------------------------------------------------------------
     def set_region(self, frame: Frame) -> None:
+        self._region = frame
+        f = self.view_frame(frame)
         self._quiet = True
-        self.roi.setPos(frame.o, finish=False)
-        self.roi.setSize((frame.width, frame.height), finish=False)
-        self.roi.setAngle(frame.angle, finish=False)
+        self.roi.setPos(f.o, finish=False)
+        self.roi.setSize((f.width, f.height), finish=False)
+        self.roi.setAngle(f.angle, finish=False)
         self._quiet = False
 
     def set_region_editable(self, editable: bool) -> None:
         self.roi.translatable = editable
+        self.drawing = editable
         for h in self.roi.getHandles():
             h.setVisible(editable)
-        self._rot_handle.setVisible(editable and self._rotatable)
 
     def set_marker(self, fast: float | None, slow: float | None) -> None:
         if fast is None or slow is None:
+            self._marker = None
             self.marker.setData([], [])
         else:
-            self.marker.setData([fast], [slow])
+            self._marker = (fast, slow)
+            q = self.to_view(fast, slow)
+            self.marker.setData([q.x()], [q.y()])
 
     def _roi_done(self) -> None:
         if self._quiet:
@@ -233,19 +368,20 @@ class ChannelImage(QWidget):
         p, s, a = self.roi.pos(), self.roi.size(), self.roi.angle()
         th = math.radians(a)
         c, sn = math.cos(th), math.sin(th)
-        cx = p.x() + c * s.x() / 2 - sn * s.y() / 2
-        cy = p.y() + sn * s.x() / 2 + c * s.y() / 2
-        self.region_edited.emit(cx, cy, s.x(), s.y(), a)
+        centre = self.to_display(QPointF(p.x() + c * s.x() / 2 - sn * s.y() / 2,
+                                         p.y() + sn * s.x() / 2 + c * s.y() / 2))
+        self.region_edited.emit(centre.x(), centre.y(), s.x(), s.y(), a + self._view_angle)
 
     def _mouse_moved(self, pos) -> None:
         if not self.plot.sceneBoundingRect().contains(pos):
             return
-        pt = self.plot.vb.mapSceneToView(pos)
+        vpt = self.plot.vb.mapSceneToView(pos)
+        pt = self.to_display(vpt)
         uf, us = self._units
         text = f"{pt.x():9.4g} {uf}, {pt.y():9.4g} {us}"
         d = self._data
         if d is not None and self._inv is not None:
-            q = self._inv.map(QPointF(pt.x(), pt.y()))
+            q = self._inv.map(vpt)
             col, row = int(math.floor(q.x())), int(math.floor(q.y()))
             if 0 <= row < d.shape[0] and 0 <= col < d.shape[1] and np.isfinite(d[row, col]):
                 text += f"   {self.name}: {d[row, col]:.5g}"
@@ -253,13 +389,14 @@ class ChannelImage(QWidget):
 
     def _mouse_clicked(self, ev) -> None:
         if ev.double() and ev.button() == Qt.MouseButton.LeftButton:
-            pt = self.plot.vb.mapSceneToView(ev.scenePos())
+            pt = self.to_display(self.plot.vb.mapSceneToView(ev.scenePos()))
             self.move_requested.emit(pt.x(), pt.y())
             ev.accept()
 
 
 class ImageArea(QWidget):
     region_edited = pyqtSignal(float, float, float, float, float)
+    align_requested = pyqtSignal(float)
     move_requested = pyqtSignal(float, float)
     hovered = pyqtSignal(str)
 
@@ -272,6 +409,7 @@ class ImageArea(QWidget):
         self.stack: np.ndarray | None = None        # (n_ch, n_slices, ny, nx)
         self.stack_labels: list[str] = []
         self.frame = Frame.rect(QRectF(0, 0, 1, 1))
+        self._view_args = None
         self.slice = 0
         self._follow = True
         self._dirty = False
@@ -306,6 +444,11 @@ class ImageArea(QWidget):
         for w in (self.cmap, self.btn_auto, self.btn_level, self.btn_fit):
             bar.addWidget(w)
         bar.addStretch(1)
+        hint = QLabel("drag: region · Shift/Ctrl: square · Alt-drag: align angle · "
+                      "middle: pan · wheel: zoom")
+        hint.setProperty("muted", True)
+        bar.addWidget(hint)
+        bar.addSpacing(12)
         bar.addWidget(self.slice_label)
         bar.addWidget(self.slider)
         lay.addLayout(bar)
@@ -330,10 +473,14 @@ class ImageArea(QWidget):
             v = ChannelImage(n, self._dark)
             v.set_cmap(self.cmap.currentText())
             v.region_edited.connect(self.region_edited)
+            v.align_requested.connect(self.align_requested)
             v.move_requested.connect(self.move_requested)
             v.hovered.connect(self.hovered)
             self.grid.addWidget(v, i // cols, i % cols)
             self.views.append(v)
+        if self._view_args is not None:
+            for v in self.views:
+                v.set_view(*self._view_args)
         for v in self.views[1:]:
             v.plot.setXLink(self.views[0].plot)
             v.plot.setYLink(self.views[0].plot)
@@ -343,9 +490,10 @@ class ImageArea(QWidget):
         for v in self.views:
             v.set_axes(fast_label, slow_label, travel, units, lock_aspect, refit)
 
-    def set_rotatable(self, on: bool) -> None:
+    def set_view(self, angle: float, pivot: QPointF) -> None:
+        self._view_args = (angle, pivot)
         for v in self.views:
-            v.set_rotatable(on)
+            v.set_view(angle, pivot)
 
     def set_theme(self, dark: bool) -> None:
         self._dark = dark
@@ -448,6 +596,9 @@ class ImageArea(QWidget):
         if not self.views:
             return
         to_image = self._fit_image_next and self.stack is not None
-        rect = self.frame.bounds() if to_image else self.views[0].travel.rect()
-        self.views[0].plot.setRange(rect, padding=0.02)
+        v = self.views[0]
+        if to_image:
+            v.plot.setRange(v.view_frame(self.frame).bounds(), padding=0.02)
+        else:
+            v.fit_travel()
         self._fit_image_next = not to_image

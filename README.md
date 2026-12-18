@@ -45,27 +45,40 @@ is detected and replaced by v2 defaults (profiles are kept).
   and locate plots all follow the switch.
 - **Stage**: type a position into X/Y/Z and press Enter, use ±, or
   **Ctrl+arrows** / **Ctrl+PgUp/PgDn** to jog. Double-click an image to move there.
-- **Scan region**: drag, resize or rotate (round handle) the dashed box on the
-  image, or edit Center / Size / **Angle** (XY, counter-clockwise, physical
-  frame). *Full range* = whole travel. The sidebar shows pixel size, samples
-  per pixel and the estimated time, or why the scan can't run.
-- **Advanced** (fold under the scan settings): settle, overscan, lag, slow-axis
-  direction, flyback slew (auto = config max) and *Z follows surface plane*.
+- **Scan region**: drag on empty image space to draw a new region, or move and
+  resize the dashed box; hold **Shift** or **Ctrl** for a square. Middle-drag
+  pans, the wheel zooms. Or type Center / Size. *Full range* = whole travel.
+  The sidebar shows pixel size, samples per pixel and the estimated time, or
+  why the scan can't run.
+- **Angle** (XY): type it, or **Alt-drag along a feature** (a trench, a lattice
+  row) to make the fast axis follow it. The image view then turns into the
+  scan frame (axes X′, Y′): the region and the image stay upright rectangles,
+  and the travel outline turns instead.
+- **Mode**: *Raster* (acquire forward, flyback; robust), *Meander* (acquire
+  both ways, about 2× faster; tune *Lag* until alternate lines line up) or
+  *Step* (move, settle and integrate at every pixel; slow, no motion blur or
+  lag; the time field becomes the per-pixel *Dwell*, *Settle* is per pixel).
+- **Scan up / Scan down** start the scan from the bottom or the top of the
+  region (F5 repeats the last direction, Esc stops).
+- **Advanced** (fold under the scan settings): settle, overscan, lag, flyback
+  slew (auto = config max) and *Z follows surface plane*.
 - **Presets**: *Save* stores every scan setting (in volts, so they survive a
   units or calibration change) under a name in `presets.yaml` beside
   `config.yaml`; pick one to load it, *Delete* removes it. *File → Load
   settings from scan…* takes them from any saved scan. The last settings
   come back on restart.
-- **Start / Stop**: F5 / Esc. Every scan is saved automatically
+- Every scan is saved automatically
   (`Documents\PiezoScanner\Scan_<date>_<time>.h5`; *File → Data folder…*).
 - **Z stack** (XY plane): Z range + slices. The slider above the image
   browses slices; each slice is flushed to disk as it completes.
 - **Live line**: repeats the fast-axis line at the current slow position;
-  the Scope switches to *Profile* — the tool for maximising a reflection
+  the Scope switches to *Line profile* — the tool for maximising a reflection
   signal while adjusting optics.
-- **Scope** (bottom dock): *Roll*, *Trigger* (edge on any channel, with
-  averaging — e.g. trigger on `X cmd` rising through the scan centre) and
-  *Profile*. Inputs on the left axis, commanded outputs on the right. The big
+- **Scope** (bottom dock): *Rolling* (scrolling chart recorder), *Triggered*
+  (each sweep starts on an edge of any channel so a repeating signal stands
+  still, with averaging; e.g. trigger on `X cmd` rising through the scan
+  centre) and *Line profile* (signal vs position along the line). `X/Y/Z cmd`
+  are the commanded output voltages, delay-aligned with the inputs. Inputs on the left axis, commanded outputs on the right. The big
   readout is mean and σ of the first visible input. **Outputs** opens a strip
   to set every output (AUX included) while watching, and a **signal
   generator**: sine / triangle / square about the output's current value,

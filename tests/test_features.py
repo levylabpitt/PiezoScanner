@@ -210,3 +210,49 @@ def test_engine_rotated_scan_matches_rotated_image(engine):
     # 90° CCW: the rotated frame's (row, col) = original (col, n-1-row)
     expected = np.rot90(a, k=1)
     assert np.corrcoef(expected.ravel(), b.ravel())[0, 1] > 0.98
+
+
+# -- scan modes ------------------------------------------------------------------------------
+@pytest.mark.parametrize("mode", ["meander", "step"])
+def test_mode_pixel_centres(mode):
+    s = spec(mode=mode, n_fast=16, n_slow=4, overscan=0.1)
+    plan = build_raster(s, START, fs=FS, max_slew=300, limits=LIMITS, post_samples=100)
+    xs = 3.0 + 4.0 * (np.arange(16) + 0.5) / 16
+    for k in range(4):
+        seg = plan.program.chunk(int(plan.windows[k]), plan.ramp_n)[0]
+        if plan.stride:
+            px = np.array([plan.program.chunk(int(plan.windows[k]) + i * plan.stride, plan.dwell)[0].mean()
+                           for i in range(16)])
+        else:
+            px = seg.reshape(16, -1).mean(axis=1)
+            if plan.flip is not None and plan.flip[k]:
+                px = px[::-1]
+        np.testing.assert_allclose(px, xs, atol=1e-9)
+        y = plan.program.chunk(int(plan.windows[k]), plan.ramp_n)[1]
+        assert np.ptp(y) < 1e-12
+    v = plan.program.chunk(0, plan.program.total)
+    assert np.max(np.abs(np.diff(v, axis=1))) < 0.05
+
+
+def test_meander_faster_than_raster():
+    r = build_raster(spec(n_slow=32), START, fs=FS, max_slew=100, limits=LIMITS, post_samples=100)
+    m = build_raster(spec(n_slow=32, mode="meander"), START, fs=FS, max_slew=100, limits=LIMITS,
+                     post_samples=100)
+    assert m.program.total < r.program.total
+
+
+@pytest.mark.parametrize("mode", ["raster", "meander", "step"])
+def test_engine_modes_match(engine, mode):
+    from piezoscanner.core.simrig import MECH_LAG
+    engine.move(z=5.0).result(10)
+    s = spec(fast_range=(1.0, 4.0), slow_range=(1.0, 4.0), n_fast=40, n_slow=30,
+             line_time=0.005 if mode != "step" else 0.004, settle=0.0005 if mode == "step" else 0.001,
+             lag=MECH_LAG, mode=mode)
+    engine.scan(s).result(120)
+    rows = {e.row: e.pixels[0] for e in drain(engine, LineEvent)}
+    img = np.stack([rows[r] for r in range(30)])
+    ref_s = s.with_(mode="raster")
+    engine.scan(ref_s).result(60)
+    rows = {e.row: e.pixels[0] for e in drain(engine, LineEvent)}
+    ref = np.stack([rows[r] for r in range(30)])
+    assert np.corrcoef(img.ravel(), ref.ravel())[0, 1] > 0.97

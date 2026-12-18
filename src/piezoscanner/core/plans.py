@@ -30,6 +30,11 @@ import numpy as np
 from .waveform import Program, ProgramBuilder, map_program, move_samples
 
 PLANES: dict[str, tuple[str, str]] = {"XY": ("x", "y"), "XZ": ("x", "z"), "YZ": ("y", "z")}
+# raster: acquire on the trace only, quintic flyback (robust; lag only shifts the image)
+# meander: acquire on trace and retrace (about 2x faster; needs the lag tuned or
+#          alternate lines shear apart)
+# step: move, settle, dwell at every pixel (slow; no motion blur, no lag)
+SCAN_MODES: tuple[str, ...] = ("raster", "meander", "step")
 WAVE_SHAPES: tuple[str, ...] = ("Sine", "Triangle", "Square")
 
 
@@ -52,6 +57,8 @@ class ScanSpec:
     scales: tuple[float, float] = (1.0, 1.0)   # unit/V of fast & slow (for physical rotation)
     tilt: tuple[float, float] | None = None    # dZ/dX, dZ/dY (V/V): Z follows a plane
     flyback_slew: float = 0.0      # V/s; 0 = use the configured max slew
+    mode: str = "raster"           # see SCAN_MODES; step: line_time = n_fast x dwell,
+                                   # settle = per-pixel settle
 
     @property
     def is_stack(self) -> bool:
@@ -95,11 +102,18 @@ class ScanSpec:
 @dataclass
 class Plan:
     """A program plus where its data lives: ``windows[k]`` is the AO sample index
-    at which acquisition window ``k`` (``ramp_n`` samples) begins."""
+    at which acquisition window ``k`` (``ramp_n`` samples) begins.
+
+    ``stride``/``dwell`` (step mode): pixel ``i`` is samples ``[i*stride,
+    i*stride + dwell)`` of the window instead of an equal share of it.
+    ``flip[k]``: window ``k`` runs high→low (meander retrace)."""
 
     program: Program
     windows: np.ndarray
     ramp_n: int
+    stride: int = 0
+    dwell: int = 0
+    flip: np.ndarray | None = None
 
 
 # -- geometry helpers ----------------------------------------------------------------
@@ -192,6 +206,8 @@ def validate_scan(spec: ScanSpec, fs: float, limits: dict[str, tuple[float, floa
             raise ValueError(f"Axis {ax.upper()} is not configured")
     if spec.n_fast < 2 or spec.n_slow < 1:
         raise ValueError("Need at least 2 pixels per line and 1 line")
+    if spec.mode not in SCAN_MODES:
+        raise ValueError(f"Unknown scan mode {spec.mode!r}")
     if spec.line_time * fs < spec.n_fast * (1 - 1e-9):
         raise ValueError(
             f"Line time {spec.line_time * 1e3:.2f} ms gives {int(spec.line_time * fs)} samples at "
@@ -242,15 +258,23 @@ def _raster(spec, start, fs, max_slew, limits, post_samples, stack_value, z_sett
     mapping = scan_map(spec, axes)
     vstart = _to_virtual(mapping, axes, start)
     lo, hi = spec.fast_range
-    ramp_n = ramp_samples(spec.line_time, spec.n_fast, fs)
-    clip = (-np.inf, np.inf) if spec.rotated else limits[fast]
-    b, m, pre, end = _ramp(lo, hi, ramp_n, spec.overscan, *clip)
     ys = spec.slow_values()
     slow_step = abs(ys[1] - ys[0]) if len(ys) > 1 else 0.0
     fly_slew = spec.flyback_slew if spec.flyback_slew > 0 else max_slew
+    settle_n = int(round(max(spec.settle, 0.0) * fs))
+    clip = (-np.inf, np.inf) if spec.rotated else limits[fast]
+    ctx = dict(fast=fast, slow=slow, axes=axes, mapping=mapping, lo=lo, hi=hi, ys=ys,
+               slow_step=slow_step, fly_slew=fly_slew, settle_n=settle_n, clip=clip, fs=fs,
+               max_slew=max_slew)
 
     builder = ProgramBuilder(axes, vstart)
-    first = {fast: pre, slow: float(ys[0])}
+    if spec.mode == "step":
+        x0 = lo + (hi - lo) * 0.5 / spec.n_fast
+    elif spec.mode == "meander":
+        x0 = _meander_geometry(spec, ctx)["pre_f"]
+    else:
+        x0 = _ramp(lo, hi, ramp_samples(spec.line_time, spec.n_fast, fs), spec.overscan, *clip)[2]
+    first = {fast: x0, slow: float(ys[0])}
     if stack_value is not None and spec.stack_axis:
         first[spec.stack_axis] = float(stack_value)
     elif mapping is not None and spec.tilt is not None and "z" in start:
@@ -260,21 +284,85 @@ def _raster(spec, start, fs, max_slew, limits, post_samples, stack_value, z_sett
     builder.smooth_to(lead_n, **first)
     if stack_value is not None:
         builder.hold(int(round(z_settle * fs)))
-    settle_n = int(round(max(spec.settle, 0.0) * fs))
-    fly_n = move_samples(_real_moves(mapping, axes, {fast: end - pre, slow: slow_step}),
-                         fly_slew, fs, min_time=0.002)
 
-    windows = np.empty(len(ys), dtype=np.int64)
-    for k, y in enumerate(ys):
-        if k:
-            builder.smooth_to(fly_n, **{fast: pre, slow: float(y)})
-        builder.hold(settle_n)
-        windows[k] = builder.affine(m + ramp_n, fast, pre, b) + m
-    builder.smooth_to(fly_n, **{fast: pre})
-    builder.hold(max(post_samples - fly_n, 0) + 2)
+    body = {"raster": _lines_raster, "meander": _lines_meander, "step": _lines_step}[spec.mode]
+    plan_kw = body(spec, builder, ctx)
+    builder.hold(post_samples + 2)
     program = _finish(builder.build(), mapping)
     _check_bounds(program, limits)
-    return Plan(program, windows, ramp_n)
+    return Plan(program, **plan_kw)
+
+
+def _lines_raster(spec, builder, c) -> dict:
+    fast, slow = c["fast"], c["slow"]
+    ramp_n = ramp_samples(spec.line_time, spec.n_fast, c["fs"])
+    b, m, pre, end = _ramp(c["lo"], c["hi"], ramp_n, spec.overscan, *c["clip"])
+    fly_n = move_samples(_real_moves(c["mapping"], c["axes"], {fast: end - pre, slow: c["slow_step"]}),
+                         c["fly_slew"], c["fs"], min_time=0.002)
+    windows = np.empty(len(c["ys"]), dtype=np.int64)
+    for k, y in enumerate(c["ys"]):
+        if k:
+            builder.smooth_to(fly_n, **{fast: pre, slow: float(y)})
+        builder.hold(c["settle_n"])
+        windows[k] = builder.affine(m + ramp_n, fast, pre, b) + m
+    builder.smooth_to(fly_n, **{fast: pre})
+    return dict(windows=windows, ramp_n=ramp_n)
+
+
+def _meander_geometry(spec, c) -> dict:
+    ramp_n = ramp_samples(spec.line_time, spec.n_fast, c["fs"])
+    lo, hi = c["lo"], c["hi"]
+    b, m1, _, _ = _ramp(lo, hi, ramp_n, spec.overscan, *c["clip"])
+    _, m2, _, _ = _ramp(hi, lo, ramp_n, spec.overscan, *c["clip"])
+    m = min(m1, m2)
+    return dict(ramp_n=ramp_n, b=b, m=m, pre_f=lo + b * (0.5 - m), pre_r=hi - b * (0.5 - m))
+
+
+def _lines_meander(spec, builder, c) -> dict:
+    """Trace lo→hi, step the slow axis, retrace hi→lo, ... Each ramp carries
+    the overscan at both ends, so it finishes exactly where the next starts."""
+    fast, slow = c["fast"], c["slow"]
+    g = _meander_geometry(spec, c)
+    ramp_n, b, m = g["ramp_n"], g["b"], g["m"]
+    turn_n = move_samples(_real_moves(c["mapping"], c["axes"], {slow: c["slow_step"]}),
+                          c["fly_slew"], c["fs"], min_time=0.001)
+    n = len(c["ys"])
+    windows = np.empty(n, dtype=np.int64)
+    flip = np.zeros(n, dtype=bool)
+    for k, y in enumerate(c["ys"]):
+        rev = bool(k % 2)
+        if k:
+            builder.smooth_to(turn_n, **{slow: float(y)})
+        builder.hold(c["settle_n"])
+        start = g["pre_r"] if rev else g["pre_f"]
+        windows[k] = builder.affine(2 * m + ramp_n, fast, start, -b if rev else b) + m
+        flip[k] = rev
+    return dict(windows=windows, ramp_n=ramp_n, flip=flip)
+
+
+def _lines_step(spec, builder, c) -> dict:
+    """Point by point: every pixel is approached from below (same direction,
+    so piezo hysteresis can't shear the image), settled, then integrated."""
+    fast, slow, fs = c["fast"], c["slow"], c["fs"]
+    n = spec.n_fast
+    lo, hi = c["lo"], c["hi"]
+    xs = lo + (hi - lo) * (np.arange(n) + 0.5) / n
+    dwell = max(int(round(spec.line_time * fs / n)), 1)
+    step_n = move_samples(_real_moves(c["mapping"], c["axes"], {fast: (hi - lo) / n}),
+                          c["max_slew"], fs, min_time=0.0003)
+    fly_n = move_samples(_real_moves(c["mapping"], c["axes"], {fast: hi - lo, slow: c["slow_step"]}),
+                         c["fly_slew"], fs, min_time=0.002)
+    settle = c["settle_n"]
+    windows = np.empty(len(c["ys"]), dtype=np.int64)
+    for k, y in enumerate(c["ys"]):
+        if k:
+            builder.smooth_to(fly_n, **{fast: float(xs[0]), slow: float(y)})
+        windows[k] = builder.hold(settle + dwell) + settle
+        for x in xs[1:]:
+            builder.smooth_to(step_n, **{fast: float(x)})
+            builder.hold(settle + dwell)
+    stride = step_n + settle + dwell
+    return dict(windows=windows, ramp_n=(n - 1) * stride + dwell, stride=stride, dwell=dwell)
 
 
 # -- 1D sweep ------------------------------------------------------------------------

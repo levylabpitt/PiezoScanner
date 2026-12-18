@@ -26,6 +26,7 @@ class ScanSettings:
     lag: float = 0.0                            # s
     slow_down: bool = False
     flyback_slew: float = 0.0                   # V/s, 0 = config max
+    mode: str = "raster"                        # raster | meander | step
     follow_tilt: bool = False
     stack: bool = False
     z_range: tuple[float, float] = (4.0, 6.0)   # V
@@ -46,6 +47,8 @@ class ScanSettings:
         if s.plane not in PLANES:
             s.plane = "XY"
         s.pixels = (int(s.pixels[0]), int(s.pixels[1]))
+        if s.mode not in ("raster", "meander", "step"):
+            s.mode = "raster"
         return s
 
     @classmethod
@@ -57,7 +60,7 @@ class ScanSettings:
             size=(spec.fast_range[1] - spec.fast_range[0], spec.slow_range[1] - spec.slow_range[0]),
             angle=spec.angle, pixels=(spec.n_fast, spec.n_slow), line_time=spec.line_time,
             settle=spec.settle, overscan=spec.overscan, lag=spec.lag, slow_down=spec.slow_down,
-            flyback_slew=spec.flyback_slew, follow_tilt=spec.tilt is not None,
+            flyback_slew=spec.flyback_slew, mode=spec.mode, follow_tilt=spec.tilt is not None,
             stack=spec.is_stack,
             z_range=(float(min(z)), float(max(z))) if z else (4.0, 6.0),
             z_steps=len(z) if z else 11,
@@ -77,7 +80,7 @@ class ScanSettings:
             stack_values=tuple(np.linspace(*self.z_range, self.z_steps)) if stack else (),
             angle=self.angle if self.plane == "XY" else 0.0, scales=scales,
             tilt=tilt if (self.follow_tilt and self.plane == "XY" and has_z) else None,
-            flyback_slew=self.flyback_slew,
+            flyback_slew=self.flyback_slew, mode=self.mode,
         )
 
 

@@ -134,7 +134,9 @@ class _WindowCutter:
     hands each one (binned to pixels) to ``on_window``."""
 
     def __init__(self, window_start: Callable[[int], int], count: int | None, ramp_n: int,
-                 n_px: int, shift: int, on_window: Callable[[int, np.ndarray], None]):
+                 n_px: int, shift: int, on_window: Callable[[int, np.ndarray], None],
+                 binner: Callable[[np.ndarray], np.ndarray] | None = None):
+        self.binner = binner or (lambda seg: bin_mean(seg, n_px))
         self.window_start = window_start
         self.count = count
         self.ramp_n = ramp_n
@@ -160,13 +162,22 @@ class _WindowCutter:
             if e > end:
                 break
             seg = self.buf[:, s - self.base:e - self.base]
-            self.on_window(self.k, bin_mean(seg, self.n_px))
+            self.on_window(self.k, self.binner(seg))
             self.k += 1
         if not self.done():
             keep = max(self.window_start(self.k) + self.shift, 0) - self.base
             if keep > 0:
                 self.buf = self.buf[:, min(keep, self.buf.shape[1]):]
                 self.base += min(keep, end - self.base)
+
+
+def _step_binner(n: int, stride: int, dwell: int) -> Callable[[np.ndarray], np.ndarray]:
+    """Mean of each pixel's dwell, skipping the moves between pixels."""
+    def binner(seg: np.ndarray) -> np.ndarray:
+        padded = np.zeros((seg.shape[0], n * stride), dtype=seg.dtype)
+        padded[:, :seg.shape[1]] = seg
+        return padded.reshape(seg.shape[0], n, stride)[:, :, :dwell].mean(axis=2)
+    return binner
 
 
 class Engine:
@@ -389,14 +400,18 @@ class Engine:
                                 z_settle=self.config.motion.z_settle)
             self._emit(SliceEvent(si, z, done=False))
 
-            def on_line(k: int, pixels: np.ndarray, si=si) -> None:
+            def on_line(k: int, pixels: np.ndarray, si=si, flip=plan.flip) -> None:
                 nonlocal done_lines
                 done_lines += 1
+                if flip is not None and flip[k]:
+                    pixels = np.ascontiguousarray(pixels[:, ::-1])
                 self._emit(LineEvent(si, k, spec.row_of(k), float(ys[k]), pixels))
                 self._emit(ProgressEvent(done_lines / total_lines))
 
             cutter = _WindowCutter(lambda k, w=plan.windows: int(w[k]), len(plan.windows),
-                                   plan.ramp_n, spec.n_fast, self.delay + lag_n, on_line)
+                                   plan.ramp_n, spec.n_fast, self.delay + lag_n, on_line,
+                                   _step_binner(spec.n_fast, plan.stride, plan.dwell)
+                                   if plan.stride else None)
             completed = self._play(plan.program, consumer=cutter.feed)
             if not (completed and cutter.done()):
                 break

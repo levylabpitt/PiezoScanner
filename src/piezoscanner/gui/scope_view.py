@@ -1,9 +1,9 @@
 """AO/AI oscilloscope reading the engine's ring buffer.
 
-* **Roll** -- the latest window, scrolling.
-* **Trigger** -- edge trigger on any channel (e.g. ``X cmd`` rising through the
+* **Rolling** -- the latest window, scrolling.
+* **Triggered** -- edge trigger on any channel (e.g. ``X cmd`` rising through the
   scan centre gives a stable per-line view), with N-sweep averaging.
-* **Profile** -- the latest pixel-binned line (live-line mode, or every line of
+* **Line profile** -- the latest pixel-binned line (live-line mode, or every line of
   a running scan) against stage position.
 
 Inputs plot on the left axis, commanded outputs (delay-aligned to the inputs)
@@ -101,7 +101,18 @@ class ScopeView(QWidget):
 
         ctl = QHBoxLayout()
         self.mode = QComboBox()
-        self.mode.addItems(["Roll", "Trigger", "Profile"])
+        for text, tip in (
+                ("Rolling", "Chart recorder: the last window of every channel, scrolling "
+                            "continuously. Watch a signal while you adjust something."),
+                ("Triggered", "Classic oscilloscope: each sweep starts when the chosen channel "
+                              "crosses the level, so a repeating signal stands still; averaging "
+                              "removes noise. E.g. trigger on X cmd to see each scan line."),
+                ("Line profile", "Signal versus stage position along the fast axis, one point "
+                                 "per pixel: the line just scanned, or the Live line.")):
+            self.mode.addItem(text)
+            self.mode.setItemData(self.mode.count() - 1, tip, Qt.ItemDataRole.ToolTipRole)
+        self.mode.setToolTip("Rolling: scrolling chart · Triggered: stable repeating view · "
+                             "Line profile: signal vs position")
         self.mode.currentTextChanged.connect(self._mode_changed)
         self.timebase = QComboBox()
         for label, _ in TIMEBASES:
@@ -127,7 +138,7 @@ class ScopeView(QWidget):
                 w.currentIndexChanged.connect(self._reset_avg)
             else:
                 w.valueChanged.connect(self._reset_avg)
-        self._trig_widgets = [QLabel("Trigger"), self.trig_src, self.trig_level, self.trig_edge,
+        self._trig_widgets = [QLabel("Trigger on"), self.trig_src, self.trig_level, self.trig_edge,
                               self.avg]
         ctl.addWidget(self.mode)
         ctl.addWidget(self.timebase)
@@ -217,7 +228,11 @@ class ScopeView(QWidget):
         self.gen_freq.setSuffix(" Hz")
         self.gen_freq.setKeyboardTracking(False)
         self.btn_gen = QPushButton("Generate")
-        self.btn_gen.setToolTip("Start / stop. Peak slew is checked against the configured limit; "
+        self.btn_gen.setToolTip("Oscillate one output about where it is now: check how the stage "
+                                "follows (Triggered on its cmd, compare with a position monitor "
+                                "input), measure the lag, or sweep a spot back and forth over an "
+                                "edge while you focus or align optics.\n"
+                                "Peak slew is checked against the configured limit; "
                                 "the output returns to its centre on stop.")
         self.btn_gen.clicked.connect(self._gen_clicked)
         self.gen_axis.currentIndexChanged.connect(lambda _i: self.refresh_units())
@@ -252,7 +267,7 @@ class ScopeView(QWidget):
             self.gen_amp.setValue(self._amp_v * u.per_volt(a))
             self.gen_amp.blockSignals(False)
         self.set_position(self._position)
-        if self.mode.currentText() == "Profile" and self._profile is not None:
+        if self.mode.currentText() == "Line profile" and self._profile is not None:
             self.plot.getPlotItem().setLabel("bottom", u.label(self._profile.axis))
 
     def set_position(self, pos: dict[str, float]) -> None:
@@ -285,7 +300,9 @@ class ScopeView(QWidget):
 
     def restore(self, s: dict) -> None:
         try:
-            self.mode.setCurrentText(s.get("mode", "Roll"))
+            old = {"Roll": "Rolling", "Trigger": "Triggered", "Profile": "Line profile"}
+            m = s.get("mode", "Rolling")
+            self.mode.setCurrentText(old.get(m, m))
             self.timebase.setCurrentText(s.get("timebase", "200 ms"))
             if s.get("trig_src") in self.names:
                 self.trig_src.setCurrentText(s["trig_src"])
@@ -306,17 +323,17 @@ class ScopeView(QWidget):
 
     def _mode_changed(self, mode: str) -> None:
         for w in self._trig_widgets:
-            w.setVisible(mode == "Trigger")
-        self.timebase.setVisible(mode != "Profile")
+            w.setVisible(mode == "Triggered")
+        self.timebase.setVisible(mode != "Line profile")
         pi = self.plot.getPlotItem()
-        if mode == "Profile":
+        if mode == "Line profile":
             axis = self._profile.axis if self._profile is not None else "x"
             pi.setLabel("bottom", self.units.label(axis) if axis in self.limits else "Position")
         else:
             pi.setLabel("bottom", "Time", units="s")
         for i, c in enumerate(self.curves):
             if i >= self.n_inputs:
-                c.setVisible(mode != "Profile" and self.chips[i].isChecked())
+                c.setVisible(mode != "Line profile" and self.chips[i].isChecked())
         self._reset_avg()
         pi.enableAutoRange()
         self.vb2.enableAutoRange()
@@ -324,7 +341,7 @@ class ScopeView(QWidget):
     def _channels_changed(self) -> None:
         mode = self.mode.currentText()
         for i, (b, c) in enumerate(zip(self.chips, self.curves)):
-            c.setVisible(b.isChecked() and not (mode == "Profile" and i >= self.n_inputs))
+            c.setVisible(b.isChecked() and not (mode == "Line profile" and i >= self.n_inputs))
 
     def _reset_avg(self, *_) -> None:
         self._avg = None
@@ -333,7 +350,7 @@ class ScopeView(QWidget):
     def set_profile(self, event) -> None:
         if self._profile is None or self._profile.axis != event.axis:
             self._profile = event
-            if self.mode.currentText() == "Profile":
+            if self.mode.currentText() == "Line profile":
                 self.plot.getPlotItem().setLabel("bottom", self.units.label(event.axis))
         self._profile = event
 
@@ -342,12 +359,12 @@ class ScopeView(QWidget):
         if not self.isVisible():
             return
         mode = self.mode.currentText()
-        if mode == "Profile":
+        if mode == "Line profile":
             self._draw_profile()
             return
         window = TIMEBASES[self.timebase.currentIndex()][1]
         n = max(int(window * self.fs), 16)
-        if mode == "Roll":
+        if mode == "Rolling":
             data, _ = self.ring.latest(n)
             if data.shape[1] < 2:
                 return

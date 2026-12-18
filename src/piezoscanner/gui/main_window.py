@@ -14,7 +14,7 @@ import os
 import time
 
 import numpy as np
-from PyQt6.QtCore import QRectF, QSettings, Qt
+from PyQt6.QtCore import QPointF, QRectF, QSettings, Qt
 from PyQt6.QtGui import QAction, QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
     QApplication, QButtonGroup, QDockWidget, QFileDialog, QInputDialog, QLabel, QMainWindow,
@@ -84,6 +84,7 @@ class MainWindow(QMainWindow):
         self.presets = PresetStore()
         self._session: dict | None = None
         self._shown_spec: ScanSpec | None = None     # geometry of the image on screen
+        self._view_angle: float | None = None        # display angle the image view is turned to
         self._shut = False
 
         # -- hardware -----------------------------------------------------------------
@@ -240,6 +241,7 @@ class MainWindow(QMainWindow):
         sb.preset_save.connect(self.save_preset)
         sb.preset_delete.connect(self.delete_preset)
         self.images.region_edited.connect(self._region_from_image)
+        self.images.align_requested.connect(self._align_from_image)
         self.images.move_requested.connect(self._move_plane)
         self.images.hovered.connect(self.lbl_cursor.setText)
         lv = self.locate
@@ -256,7 +258,7 @@ class MainWindow(QMainWindow):
             lambda spec: self.bridge.watch(self.engine.generate(spec), err=self._error))
         self.scope.stop_requested.connect(self.engine.stop)
 
-        QShortcut(QKeySequence("F5"), self, self.start_scan)
+        QShortcut(QKeySequence("F5"), self, lambda: self.start_scan(self.sidebar.last_down))
         QShortcut(QKeySequence("Esc"), self, self.engine.stop)
         QShortcut(QKeySequence("Ctrl+U"), self, lambda: self.set_calibrated(not self.units.calibrated))
         for key, axis, sign in (("Ctrl+Left", "x", -1), ("Ctrl+Right", "x", 1),
@@ -298,7 +300,7 @@ class MainWindow(QMainWindow):
             angle=v["angle"] if plane == "XY" else 0.0, pixels=v["pixels"],
             line_time=v["line_ms"] / 1e3, settle=v["settle_ms"] / 1e3,
             overscan=v["overscan_pct"] / 100, lag=v["lag_us"] / 1e6, slow_down=v["down"],
-            flyback_slew=v["flyback"], follow_tilt=v["follow"], stack=v["stack"],
+            flyback_slew=v["flyback"], mode=v["mode"], follow_tilt=v["follow"], stack=v["stack"],
             z_range=(z[0], z[1]), z_steps=v["z_steps"])
 
     def apply_settings(self, ss: ScanSettings) -> None:
@@ -313,7 +315,7 @@ class MainWindow(QMainWindow):
             "size": (ss.size[0] * u.per_volt(fast), ss.size[1] * u.per_volt(slow)),
             "angle": ss.angle, "pixels": ss.pixels, "line_ms": ss.line_time * 1e3,
             "settle_ms": ss.settle * 1e3, "overscan_pct": ss.overscan * 100, "lag_us": ss.lag * 1e6,
-            "down": ss.slow_down, "flyback": ss.flyback_slew, "follow": ss.follow_tilt,
+            "down": ss.slow_down, "mode": ss.mode, "flyback": ss.flyback_slew, "follow": ss.follow_tilt,
             "stack": ss.stack, "z": z, "z_steps": ss.z_steps})
         self._plane_changed(self.sidebar.plane, refit=False)
 
@@ -392,9 +394,9 @@ class MainWindow(QMainWindow):
         fast, slow = PLANES[plane]
         u = self.units
         self._format_controls()
+        self._view_angle = None   # force the view to be re-placed
         self.images.set_axes(u.label(fast), u.label(slow), self._travel_rect(fast, slow),
                              (u.unit(fast), u.unit(slow)), u.unit(fast) == u.unit(slow), refit)
-        self.images.set_rotatable(plane == "XY")
         self.sidebar.set_follow_available(self.tilt is not None and plane == "XY"
                                           and "z" in self.limits)
         self._params_changed()
@@ -413,6 +415,7 @@ class MainWindow(QMainWindow):
             return
         ss = clamped   # within a display step of the edge: use the exact fit silently
         spec = self._spec(ss)
+        self._update_view(spec)
         self.images.set_region(self._frame(spec))
         fs = self.engine.fs
         samples = spec.line_time * fs / spec.n_fast
@@ -438,6 +441,39 @@ class MainWindow(QMainWindow):
         self.sidebar.set_info(
             f"{px[0]:.3g} × {px[1]:.3g} {unit}/px · {int(samples)} samples/px{extra}\n"
             f"≈ {_fmt_duration(est)}", ok=bool(np.isfinite(est)))
+
+    def _update_view(self, spec: ScanSpec) -> None:
+        """Turn the image view into the scan frame, so rotated scans (and their
+        region) show as upright rectangles; the travel outline turns instead."""
+        angle = self._frame(spec).angle if spec.rotated else 0.0
+        if self._view_angle is not None and abs(angle - self._view_angle) < 1e-9:
+            return
+        self._view_angle = angle
+        fast, slow = spec.fast, spec.slow
+        travel = self._travel_rect(fast, slow)
+        self.images.set_view(angle, travel.center())
+        u = self.units
+        prime = "′" if angle else ""
+        self.images.set_axes(f"{fast.upper()}{prime} ({u.unit(fast)})",
+                             f"{slow.upper()}{prime} ({u.unit(slow)})", travel,
+                             (u.unit(fast), u.unit(slow)), u.unit(fast) == u.unit(slow),
+                             refit=False)
+
+    def _align_from_image(self, a_disp: float) -> None:
+        """Alt-drag along a feature: make that the fast-axis direction."""
+        fast, slow = self._axes()
+        if self.sidebar.plane != "XY":
+            return
+        u = self.units
+        kf, ks = self._scales(fast, slow)
+        th = math.radians(a_disp)
+        px = math.cos(th) / u.per_volt(fast) * kf
+        py = math.sin(th) / u.per_volt(slow) * ks
+        ang = (math.degrees(math.atan2(py, px)) + 90) % 180 - 90
+        ss = self.read_settings()
+        ss.angle = round(ang, 2)
+        self.apply_settings(ss)
+        self.statusBar().showMessage(f"Scan angle {ss.angle:+.2f}° (fast axis along the line)", 6000)
 
     def _region_from_image(self, cx: float, cy: float, w: float, h: float, a_disp: float) -> None:
         """Region box edited on the image (display units) → settings (volts)."""
@@ -516,10 +552,13 @@ class MainWindow(QMainWindow):
     # ==================================================================================
     # scanning
     # ==================================================================================
-    def start_scan(self) -> None:
+    def start_scan(self, down: bool | None = None) -> None:
         if self.engine.state in BUSY or self.engine.state == "line":
             return
-        spec = self._spec()
+        ss = self.read_settings()
+        if down is not None:
+            ss.slow_down = down
+        spec = self._spec(ss)
         names = [i.name for i in self.engine.inputs]
         if [v.name for v in self.images.views] != names:
             self.images.set_channels(names)
@@ -604,7 +643,7 @@ class MainWindow(QMainWindow):
             return
         self.scope_dock.show()
         self.scope_dock.raise_()
-        self.scope.mode.setCurrentText("Profile")
+        self.scope.mode.setCurrentText("Line profile")
         self.bridge.watch(self.engine.line(self._spec()), err=self._error)
 
     # ==================================================================================
