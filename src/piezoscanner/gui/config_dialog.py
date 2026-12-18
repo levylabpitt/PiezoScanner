@@ -11,8 +11,8 @@ from PyQt6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
-from ..core.config import AI_RANGES, AXES, SAMPLE_RATES, AppConfig, InputConfig
-from ..core.profiles import ScannerProfile
+from ..core.config import AI_RANGES, AO_RANGES, AXES, AXIS_LABELS, SAMPLE_RATES, AppConfig, InputConfig
+from ..core.profiles import UNITS, ScannerProfile
 from ..core.rig import list_devices
 
 
@@ -61,11 +61,6 @@ class HardwareDialog(QDialog):
         idx = self.rate.findData(self.cfg.daq.sample_rate)
         self.rate.setCurrentIndex(idx if idx >= 0 else 2)
         f.addRow("Sample rate", self.rate)
-        self.ao_range = QDoubleSpinBox()
-        self.ao_range.setRange(0.1, 10)
-        self.ao_range.setValue(self.cfg.daq.ao_range)
-        self.ao_range.setSuffix(" V")
-        f.addRow("AO range ±", self.ao_range)
         self.sync = QCheckBox("Synchronize cards (reference clock, sync pulse, shared trigger)")
         self.sync.setChecked(self.cfg.daq.sync)
         f.addRow("", self.sync)
@@ -77,9 +72,12 @@ class HardwareDialog(QDialog):
         # -- axes & motion ----------------------------------------------------------
         ax = QWidget()
         al = QVBoxLayout(ax)
-        self.axes_table = QTableWidget(len(AXES), 2)
-        self.axes_table.setHorizontalHeaderLabels(["Output channel", "Stage profile"])
-        self.axes_table.setVerticalHeaderLabels([a.upper() for a in AXES])
+        self.axes_table = QTableWidget(len(AXES), 3)
+        self.axes_table.setHorizontalHeaderLabels(["Output channel", "Stage profile", "Range ±V"])
+        self.axes_table.setVerticalHeaderLabels([AXIS_LABELS[a] for a in AXES])
+        self.axes_table.setToolTip("AUX is a spare output: set it from Scope → Outputs, drive it "
+                                   "with the generator. Range ±1 V gives 10× finer AO resolution "
+                                   "for small-travel or low-voltage stages.")
         self.axes_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         al.addWidget(self.axes_table)
         fm = QFormLayout()
@@ -112,13 +110,17 @@ class HardwareDialog(QDialog):
         # -- profiles -------------------------------------------------------------------
         pr = QWidget()
         pl = QVBoxLayout(pr)
-        self.prof_table = QTableWidget(0, 5)
-        self.prof_table.setHorizontalHeaderLabels(["Name", "Vmin", "Vmax", "µm/V", "Calibrated"])
+        self.prof_table = QTableWidget(0, 7)
+        self.prof_table.setHorizontalHeaderLabels(
+            ["Name", "Vmin", "Vmax", "Scale /V", "Unit", "Offset", "Calibrated"])
+        self.prof_table.setToolTip("position = offset + scale × volts, in the unit. Vmin…Vmax is "
+                                   "the safe output window; every trajectory is checked against it.")
         self.prof_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         pl.addWidget(self.prof_table)
         prow = QHBoxLayout()
         add, rem = QPushButton("Add"), QPushButton("Remove")
-        add.clicked.connect(lambda: self._add_profile(ScannerProfile("New", 0.0, 10.0, 1.0, False)))
+        add.clicked.connect(lambda: self._add_profile(
+            ScannerProfile("New", 0.0, 10.0, 1.0, "µm", 0.0, calibrated=False)))
         rem.clicked.connect(lambda: self.prof_table.removeRow(self.prof_table.currentRow()))
         prow.addWidget(add)
         prow.addWidget(rem)
@@ -172,6 +174,14 @@ class HardwareDialog(QDialog):
             if cur_pr in names:
                 pc.setCurrentText(cur_pr)
             self.axes_table.setCellWidget(r, 1, pc)
+            cur_rg = (float(self.axes_table.cellWidget(r, 2).currentData())
+                      if self.axes_table.cellWidget(r, 2) else self.cfg.axes[a].range)
+            rg = QComboBox()
+            for v in AO_RANGES:
+                rg.addItem(f"{v:g}", v)
+            j = rg.findData(cur_rg)
+            rg.setCurrentIndex(j if j >= 0 else len(AO_RANGES) - 1)
+            self.axes_table.setCellWidget(r, 2, rg)
 
         existing = {i.channel: i for i in self._read_inputs()} or {i.channel: i for i in self.cfg.inputs}
         self.inputs_table.setRowCount(len(ai))
@@ -226,20 +236,30 @@ class HardwareDialog(QDialog):
         r = self.prof_table.rowCount()
         self.prof_table.insertRow(r)
         self.prof_table.setCellWidget(r, 0, QLineEdit(p.name))
-        for c, (v, lo, hi) in enumerate(((p.vmin, -200, 200), (p.vmax, -200, 200),
-                                         (p.calibration_um_per_v, 0.001, 1000)), start=1):
+        for c, (v, lo, hi, dec) in enumerate(((p.vmin, -200, 200, 3), (p.vmax, -200, 200, 3),
+                                              (p.scale, -1e6, 1e6, 5)), start=1):
             s = QDoubleSpinBox()
             s.setRange(lo, hi)
-            s.setDecimals(3)
+            s.setDecimals(dec)
             s.setValue(v)
             self.prof_table.setCellWidget(r, c, s)
+        unit = QComboBox()
+        unit.setEditable(True)
+        unit.addItems(UNITS)
+        unit.setCurrentText(p.unit)
+        self.prof_table.setCellWidget(r, 4, unit)
+        off = QDoubleSpinBox()
+        off.setRange(-1e9, 1e9)
+        off.setDecimals(4)
+        off.setValue(p.offset)
+        self.prof_table.setCellWidget(r, 5, off)
         cb = QCheckBox()
         cb.setChecked(p.calibrated)
         w = QWidget()
         hl = QHBoxLayout(w)
         hl.setContentsMargins(6, 0, 0, 0)
         hl.addWidget(cb)
-        self.prof_table.setCellWidget(r, 4, w)
+        self.prof_table.setCellWidget(r, 6, w)
 
     def _profile_names(self) -> list[str]:
         return [self.prof_table.cellWidget(r, 0).text().strip()
@@ -256,8 +276,10 @@ class HardwareDialog(QDialog):
                 name=name,
                 vmin=self.prof_table.cellWidget(r, 1).value(),
                 vmax=self.prof_table.cellWidget(r, 2).value(),
-                calibration_um_per_v=self.prof_table.cellWidget(r, 3).value(),
-                calibrated=self.prof_table.cellWidget(r, 4).findChild(QCheckBox).isChecked(),
+                scale=self.prof_table.cellWidget(r, 3).value(),
+                unit=self.prof_table.cellWidget(r, 4).currentText().strip() or "V",
+                offset=self.prof_table.cellWidget(r, 5).value(),
+                calibrated=self.prof_table.cellWidget(r, 6).findChild(QCheckBox).isChecked(),
                 notes=old.notes if old else "",
             )
         return out
@@ -267,19 +289,22 @@ class HardwareDialog(QDialog):
         cfg = self.cfg
         cfg.daq.devices = self._device_list()
         cfg.daq.sample_rate = float(self.rate.currentData())
-        cfg.daq.ao_range = self.ao_range.value()
         cfg.daq.sync = self.sync.isChecked()
         cfg.daq.simulate = self.simulate.isChecked()
         cfg.profiles = self._read_profiles()
         for r, a in enumerate(AXES):
             cfg.axes[a].channel = self._axis_channel(r)
             cfg.axes[a].profile = self._axis_profile(r)
+            cfg.axes[a].range = float(self.axes_table.cellWidget(r, 2).currentData())
         cfg.inputs = self._read_inputs()
         cfg.motion.max_slew = self.slew.value()
         cfg.motion.z_settle = self.z_settle.value()
         for p in cfg.profiles.values():
             if p.vmax <= p.vmin:
                 QMessageBox.warning(self, "Hardware", f"Profile {p.name}: Vmax must exceed Vmin.")
+                return
+            if p.scale == 0:
+                QMessageBox.warning(self, "Hardware", f"Profile {p.name}: scale can't be zero.")
                 return
         problems = cfg.validate()
         if problems:

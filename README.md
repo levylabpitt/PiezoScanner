@@ -28,10 +28,10 @@ Run: `piezoscanner` or `python -m piezoscanner`. Tests: `pytest`.
 
 | Tab | What |
 |---|---|
-| DAQ | Device names as NI MAX shows them (**Detect** lists them), sample rate (a native DSA rate), AO range, multi-card sync |
-| Axes | Physical AO channel for X / Y / Z + stage profile; max slew (V/s) for every move and flyback; Z settle for stacks |
+| DAQ | Device names as NI MAX shows them (**Detect** lists them), sample rate (a native DSA rate), multi-card sync |
+| Axes | Physical AO channel, stage profile and AO range (±10 V, or ±1 V for 10× finer resolution) for X / Y / Z and the spare **AUX** output; max slew (V/s) for every move and flyback; Z settle for stacks |
 | Inputs | Every AI channel of the listed cards: on/off, name, range, DC/AC coupling |
-| Profiles | Safe voltage window and µm/V per stage |
+| Profiles | Safe voltage window and linear calibration per stage: `position = offset + scale × volts`, in nm, µm, mm, deg or mrad |
 
 Defaults: X = `PXI1Slot2/ao0`, Y = `PXI1Slot2/ao1`, Z = `PXI1Slot3/ao0`,
 inputs on `PXI1Slot2/ai0…` — change to match your wiring. A v1 config file
@@ -39,11 +39,23 @@ is detected and replaced by v2 defaults (profiles are kept).
 
 ## Using it
 
+- **Units** (status bar, Ctrl+U): *Calibrated* shows and takes every position in
+  each axis' profile unit; *Volts* shows raw output volts. The other system is
+  always shown, muted, beside the stage readout. Controls, image axes, scope
+  and locate plots all follow the switch.
 - **Stage**: type a position into X/Y/Z and press Enter, use ±, or
   **Ctrl+arrows** / **Ctrl+PgUp/PgDn** to jog. Double-click an image to move there.
-- **Scan region**: drag or resize the dashed rectangle on the image, or edit
-  Center / Size. *Full range* = whole travel. The sidebar shows pixel size,
-  samples per pixel and the estimated time.
+- **Scan region**: drag, resize or rotate (round handle) the dashed box on the
+  image, or edit Center / Size / **Angle** (XY, counter-clockwise, physical
+  frame). *Full range* = whole travel. The sidebar shows pixel size, samples
+  per pixel and the estimated time, or why the scan can't run.
+- **Advanced** (fold under the scan settings): settle, overscan, lag, slow-axis
+  direction, flyback slew (auto = config max) and *Z follows surface plane*.
+- **Presets**: *Save* stores every scan setting (in volts, so they survive a
+  units or calibration change) under a name in `presets.yaml` beside
+  `config.yaml`; pick one to load it, *Delete* removes it. *File → Load
+  settings from scan…* takes them from any saved scan. The last settings
+  come back on restart.
 - **Start / Stop**: F5 / Esc. Every scan is saved automatically
   (`Documents\PiezoScanner\Scan_<date>_<time>.h5`; *File → Data folder…*).
 - **Z stack** (XY plane): Z range + slices. The slider above the image
@@ -54,9 +66,23 @@ is detected and replaced by v2 defaults (profiles are kept).
 - **Scope** (bottom dock): *Roll*, *Trigger* (edge on any channel, with
   averaging — e.g. trigger on `X cmd` rising through the scan centre) and
   *Profile*. Inputs on the left axis, commanded outputs on the right. The big
-  readout is mean and σ of the first visible input.
-- **Focus** (bottom dock): sweeps Z, plots every input, marks the peak
-  (smoothed, sub-sample) and *Go to peak* parks Z there.
+  readout is mean and σ of the first visible input. **Outputs** opens a strip
+  to set every output (AUX included) while watching, and a **signal
+  generator**: sine / triangle / square about the output's current value,
+  checked against the slew limit and travel, returning to centre on stop.
+- **Locate** (bottom dock):
+  - *Locate* sweeps any axis and finds a feature of the chosen signal: peak,
+    dip, steepest rise / fall (a surface edge) or a level crossing; *Refine*
+    adds a fine sweep over ±10 % around the first hit. *Go to* approaches from
+    below, cancelling piezo hysteresis.
+  - *Optimize* sweeps the chosen axes in turn over a range that halves each
+    iteration, parking on the optimum every time, e.g. maximise reflection
+    in X, Y and Z.
+  - *Plane*: locate the surface at three or more XY spots, *Add point* at
+    each, *Fit*. With *Z follows surface plane* on, XY scans (and live line)
+    move Z along that plane so a tilted sample stays in focus.
+- **Level** (image toolbar) subtracts the best-fit plane from the displayed
+  image (display only; files keep raw data).
 - **File → Open scan…** reloads any `.h5`; **Export images (TSV)** writes the
   displayed slice per channel.
 
@@ -119,9 +145,11 @@ src/piezoscanner/
     engine.py            the DAQ thread: commands, ring buffer, events
     ringbuffer.py        multichannel ring for the scope
     storage.py           HDF5 scan files
+    analysis.py          feature location, plane fit, image leveling
+    settings.py          scan settings (volts) and presets
   gui/                   PyQt6 + pyqtgraph
     main_window.py, sidebar.py, image_view.py, scope_view.py,
-    focus_view.py, config_dialog.py, bridge.py, theme.py
+    locate_view.py, config_dialog.py, units.py, bridge.py, theme.py
 tests/                   core + engine (simulator) + DAQmx layer (fake driver)
 ```
 
@@ -131,6 +159,10 @@ tests/                   core + engine (simulator) + DAQmx layer (fake driver)
   position at that moment is read back from the driver.
 - The PI profile's calibration (1 µm/V) is a placeholder; PSJ is 8 µm/V. An
   uncalibrated axis shows a warning in the status bar.
+- Rotation and tilt following are an affine map of the whole trajectory, so
+  every rotated or tilted path is still bounds-checked and slew-limited per
+  axis before it runs. A rotated box whose overscan would leave the travel
+  scans without overscan.
 - **Not yet verified on the real chassis** (developed against the simulator
   and a fake driver): check the run report under *Help → About* on first use,
   and confirm the 4461 outputs hold their value between runs.

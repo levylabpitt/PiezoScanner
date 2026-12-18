@@ -1,21 +1,25 @@
-"""Stage profiles: voltage range and voltage->distance calibration.
+"""Stage profiles: safe output window and the linear calibration of one axis.
 
-Each profile describes the safe output-voltage window for a given piezo
-stage/amplifier combination, plus the linear calibration factor that
-converts drive voltage to physical displacement (micrometers per volt).
+``position = offset + scale * volts`` in ``unit`` (µm, nm, mm, ...). The
+profile is the only place volts become physical units; everything below the
+GUI works in volts.
 """
 
+from __future__ import annotations
+
 from dataclasses import dataclass
+
+UNITS: tuple[str, ...] = ("nm", "µm", "mm", "deg", "mrad")
 
 
 @dataclass(frozen=True)
 class ScannerProfile:
-    """Immutable description of a piezo stage/amplifier configuration."""
-
     name: str
     vmin: float
     vmax: float
-    calibration_um_per_v: float
+    scale: float = 1.0          # unit per volt
+    unit: str = "µm"
+    offset: float = 0.0         # position at 0 V
     calibrated: bool = True
     notes: str = ""
 
@@ -23,43 +27,25 @@ class ScannerProfile:
     def span_v(self) -> float:
         return self.vmax - self.vmin
 
-    @property
-    def span_um(self) -> float:
-        return self.span_v * self.calibration_um_per_v
-
     def clip_voltage(self, value: float) -> float:
-        """Clamp a requested voltage to this profile's safe range."""
         return min(max(value, self.vmin), self.vmax)
 
-    def volts_to_um(self, volts: float) -> float:
-        return volts * self.calibration_um_per_v
+    def to_unit(self, volts: float) -> float:
+        return self.offset + self.scale * volts
 
-    def um_to_volts(self, um: float) -> float:
-        return um / self.calibration_um_per_v
+    def to_volts(self, position: float) -> float:
+        return (position - self.offset) / self.scale
 
 
 DEFAULT_PROFILES: dict[str, ScannerProfile] = {
     "PSJ": ScannerProfile(
-        name="PSJ",
-        vmin=0.0,
-        vmax=10.0,
-        calibration_um_per_v=8.0,
-        calibrated=True,
-        notes="80 um travel over 10 V (8 um/V), calibrated.",
+        name="PSJ", vmin=0.0, vmax=10.0, scale=8.0, unit="µm", calibrated=True,
+        notes="80 µm travel over 10 V (8 µm/V), calibrated.",
     ),
     "PI": ScannerProfile(
-        name="PI",
-        vmin=-2.0,
-        vmax=12.0,
-        calibration_um_per_v=1.0,
-        calibrated=False,
-        notes="Placeholder calibration (1 um/V) — stage not yet calibrated. "
-              "Verify before trusting reported micrometer positions.",
+        name="PI", vmin=-2.0, vmax=12.0, scale=1.0, unit="µm", calibrated=False,
+        notes="Placeholder calibration (1 µm/V), not yet measured.",
     ),
 }
-
-# Back-compat alias: the live profile set now comes from the user's config
-# file (core.config); these defaults seed that file on first run.
-PROFILES = DEFAULT_PROFILES
 
 DEFAULT_PROFILE = "PSJ"

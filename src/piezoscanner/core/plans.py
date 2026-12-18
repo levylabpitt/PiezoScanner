@@ -13,24 +13,31 @@ Raster line layout (fast axis shown; the slow axis steps during the flyback)::
   state (constant lag) before data starts; it is clipped to the axis limits.
 * Every move is a quintic rest-to-rest segment, slew-limited by ``max_slew``,
   so the whole trajectory provably stays inside each axis' safe window.
+
+Rotation and tilt following are an affine map applied to the finished program
+(:func:`~piezoscanner.core.waveform.map_program`): the raster is laid out in a
+*virtual* frame (``u`` fast, ``v`` slow, unrotated, flat) and mapped to the
+real axes. The map's inverse is applied to the start position so the mapped
+program begins exactly where the stage is.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 
 import numpy as np
 
-from .waveform import Program, ProgramBuilder, move_samples
+from .waveform import Program, ProgramBuilder, map_program, move_samples
 
 PLANES: dict[str, tuple[str, str]] = {"XY": ("x", "y"), "XZ": ("x", "z"), "YZ": ("y", "z")}
+WAVE_SHAPES: tuple[str, ...] = ("Sine", "Triangle", "Square")
 
 
 @dataclass(frozen=True)
 class ScanSpec:
     fast: str = "x"
     slow: str = "y"
-    fast_range: tuple[float, float] = (0.0, 10.0)   # V
+    fast_range: tuple[float, float] = (0.0, 10.0)   # V, unrotated box along the fast axis
     slow_range: tuple[float, float] = (0.0, 10.0)   # V
     n_fast: int = 128
     n_slow: int = 128
@@ -41,6 +48,10 @@ class ScanSpec:
     lag: float = 0.0               # s, residual mechanical lag (stage behind command)
     stack_axis: str | None = None  # 3D: axis stepped between slices
     stack_values: tuple[float, ...] = field(default_factory=tuple)
+    angle: float = 0.0             # deg, CCW rotation of the scan box (physical frame)
+    scales: tuple[float, float] = (1.0, 1.0)   # unit/V of fast & slow (for physical rotation)
+    tilt: tuple[float, float] | None = None    # dZ/dX, dZ/dY (V/V): Z follows a plane
+    flyback_slew: float = 0.0      # V/s; 0 = use the configured max slew
 
     @property
     def is_stack(self) -> bool:
@@ -49,6 +60,14 @@ class ScanSpec:
     @property
     def n_slices(self) -> int:
         return len(self.stack_values) if self.is_stack else 1
+
+    @property
+    def center(self) -> tuple[float, float]:
+        return (sum(self.fast_range) / 2, sum(self.slow_range) / 2)
+
+    @property
+    def rotated(self) -> bool:
+        return abs(self.angle) > 1e-9
 
     def slow_values(self) -> np.ndarray:
         """Slow-axis value of each line, in acquisition order (pixel centres)."""
@@ -62,6 +81,16 @@ class ScanSpec:
     def with_(self, **kw) -> "ScanSpec":
         return replace(self, **kw)
 
+    @classmethod
+    def from_dict(cls, d: dict) -> "ScanSpec":
+        """Tolerant of fields added or removed between versions."""
+        names = {f.name for f in fields(cls)}
+        kw = {}
+        for k, v in d.items():
+            if k in names:
+                kw[k] = tuple(v) if isinstance(v, list) else v
+        return cls(**kw)
+
 
 @dataclass
 class Plan:
@@ -73,6 +102,7 @@ class Plan:
     ramp_n: int
 
 
+# -- geometry helpers ----------------------------------------------------------------
 def ramp_samples(duration: float, n_pixels: int, fs: float) -> int:
     """Active-ramp length: ``duration`` rounded up to a whole number of samples
     per pixel, so every pixel integrates exactly the same number of samples."""
@@ -93,14 +123,64 @@ def _ramp(lo: float, hi: float, ramp_n: int, overscan: float, vmin: float, vmax:
     """Slope, overscan samples and pre-start value for an active ramp lo→hi."""
     b = (hi - lo) / ramp_n
     m = int(round(max(overscan, 0.0) * ramp_n))
-    if b > 0:
+    if b > 0 and np.isfinite(vmin):
         m = min(m, int(np.floor((lo - vmin) / b + 0.5)))
-    elif b < 0:
+    elif b < 0 and np.isfinite(vmax):
         m = min(m, int(np.floor((lo - vmax) / b + 0.5)))
     m = max(m, 0)
     pre = lo + b * (0.5 - m)
     end = lo + b * (ramp_n - 0.5)
     return b, m, pre, end
+
+
+def scan_map(spec: ScanSpec, axes: list[str]) -> tuple[np.ndarray, np.ndarray] | None:
+    """Affine map virtual → real over ``axes``, or None for the identity."""
+    idx = {a: i for i, a in enumerate(axes)}
+    tilt = spec.tilt is not None and {"x", "y", "z"} <= set(idx) and \
+        {spec.fast, spec.slow} == {"x", "y"}
+    if not spec.rotated and not tilt:
+        return None
+    n = len(axes)
+    m = np.eye(n)
+    t = np.zeros(n)
+    cf, cs = spec.center
+    if spec.rotated:
+        th = np.deg2rad(spec.angle)
+        c, s = np.cos(th), np.sin(th)
+        kf, ks = spec.scales
+        i, j = idx[spec.fast], idx[spec.slow]
+        r = np.array([[c, -s * ks / kf], [s * kf / ks, c]])
+        m[np.ix_([i, j], [i, j])] = r
+        t[[i, j]] = np.array([cf, cs]) - r @ np.array([cf, cs])
+    if tilt:
+        a, b = spec.tilt
+        xi, yi, zi = idx["x"], idx["y"], idx["z"]
+        cx, cy = (cf, cs) if spec.fast == "x" else (cs, cf)
+        row = m[zi] + a * m[xi] + b * m[yi]
+        tz = t[zi] + a * (t[xi] - cx) + b * (t[yi] - cy)
+        m[zi], t[zi] = row, tz
+    return m, t
+
+
+def _to_virtual(mapping, axes: list[str], start: dict[str, float]) -> dict[str, float]:
+    if mapping is None:
+        return dict(start)
+    m, t = mapping
+    vec = np.array([start[a] for a in axes]) - t
+    return {a: float(v) for a, v in zip(axes, np.linalg.solve(m, vec))}
+
+
+def _real_moves(mapping, axes: list[str], delta: dict[str, float]) -> dict[str, float]:
+    """Real per-axis displacement caused by a virtual displacement ``delta``."""
+    if mapping is None:
+        return dict(delta)
+    m, _ = mapping
+    vec = np.array([delta.get(a, 0.0) for a in axes])
+    return {a: float(v) for a, v in zip(axes, m @ vec)}
+
+
+def _finish(program: Program, mapping) -> Program:
+    return program if mapping is None else map_program(program, *mapping)
 
 
 def validate_scan(spec: ScanSpec, fs: float, limits: dict[str, tuple[float, float]]) -> None:
@@ -118,17 +198,20 @@ def validate_scan(spec: ScanSpec, fs: float, limits: dict[str, tuple[float, floa
             f"{fs:g} S/s, fewer than {spec.n_fast} pixels. Lengthen the line "
             f"(≥ {spec.n_fast / fs * 1e3:.2f} ms) or raise the sample rate.")
     for ax, rng in ((spec.fast, spec.fast_range), (spec.slow, spec.slow_range)):
+        if rng[1] <= rng[0]:
+            raise ValueError(f"{ax.upper()} range must be increasing")
+        if spec.rotated:
+            continue   # corners are checked on the mapped program
         lo, hi = limits[ax]
         if not (lo - 1e-9 <= min(rng) and max(rng) <= hi + 1e-9):
             raise ValueError(f"{ax.upper()} range {rng[0]:g}…{rng[1]:g} V is outside {lo:g}…{hi:g} V")
-        if rng[1] <= rng[0]:
-            raise ValueError(f"{ax.upper()} range must be increasing")
     if spec.is_stack:
         lo, hi = limits[spec.stack_axis]
         if min(spec.stack_values) < lo - 1e-9 or max(spec.stack_values) > hi + 1e-9:
             raise ValueError(f"{spec.stack_axis.upper()} stack is outside {lo:g}…{hi:g} V")
 
 
+# -- raster ------------------------------------------------------------------------
 def build_raster(
     spec: ScanSpec,
     start: dict[str, float],
@@ -143,23 +226,43 @@ def build_raster(
     """One 2D raster (one slice of a stack) as a single program, starting from
     the current held position ``start``."""
     validate_scan(spec, fs, limits)
+    try:
+        return _raster(spec, start, fs, max_slew, limits, post_samples, stack_value, z_settle)
+    except ValueError:
+        if spec.rotated and spec.overscan > 0:
+            # Overscan of a rotated box can poke out of the travel: drop it.
+            return _raster(spec.with_(overscan=0.0), start, fs, max_slew, limits, post_samples,
+                           stack_value, z_settle)
+        raise
+
+
+def _raster(spec, start, fs, max_slew, limits, post_samples, stack_value, z_settle) -> Plan:
     fast, slow = spec.fast, spec.slow
+    axes = list(start)
+    mapping = scan_map(spec, axes)
+    vstart = _to_virtual(mapping, axes, start)
     lo, hi = spec.fast_range
     ramp_n = ramp_samples(spec.line_time, spec.n_fast, fs)
-    b, m, pre, end = _ramp(lo, hi, ramp_n, spec.overscan, *limits[fast])
+    clip = (-np.inf, np.inf) if spec.rotated else limits[fast]
+    b, m, pre, end = _ramp(lo, hi, ramp_n, spec.overscan, *clip)
     ys = spec.slow_values()
     slow_step = abs(ys[1] - ys[0]) if len(ys) > 1 else 0.0
+    fly_slew = spec.flyback_slew if spec.flyback_slew > 0 else max_slew
 
-    builder = ProgramBuilder(list(start), start)
+    builder = ProgramBuilder(axes, vstart)
     first = {fast: pre, slow: float(ys[0])}
     if stack_value is not None and spec.stack_axis:
         first[spec.stack_axis] = float(stack_value)
-    lead_n = move_samples({a: v - builder.pos[a] for a, v in first.items()}, max_slew, fs)
+    elif mapping is not None and spec.tilt is not None and "z" in start:
+        first["z"] = float(start["z"])   # Z at the scan centre = where Z is now
+    lead_n = move_samples(_real_moves(mapping, axes, {a: v - builder.pos[a] for a, v in first.items()}),
+                          max_slew, fs)
     builder.smooth_to(lead_n, **first)
     if stack_value is not None:
         builder.hold(int(round(z_settle * fs)))
     settle_n = int(round(max(spec.settle, 0.0) * fs))
-    fly_n = move_samples({fast: end - pre, slow: slow_step}, max_slew, fs, min_time=0.002)
+    fly_n = move_samples(_real_moves(mapping, axes, {fast: end - pre, slow: slow_step}),
+                         fly_slew, fs, min_time=0.002)
 
     windows = np.empty(len(ys), dtype=np.int64)
     for k, y in enumerate(ys):
@@ -169,11 +272,12 @@ def build_raster(
         windows[k] = builder.affine(m + ramp_n, fast, pre, b) + m
     builder.smooth_to(fly_n, **{fast: pre})
     builder.hold(max(post_samples - fly_n, 0) + 2)
-    program = builder.build()
+    program = _finish(builder.build(), mapping)
     _check_bounds(program, limits)
     return Plan(program, windows, ramp_n)
 
 
+# -- 1D sweep ------------------------------------------------------------------------
 @dataclass(frozen=True)
 class SweepSpec:
     axis: str = "z"
@@ -202,9 +306,9 @@ def build_sweep(
     for v in (spec.v_from, spec.v_to):
         if not lo - 1e-9 <= v <= hi + 1e-9:
             raise ValueError(f"Sweep {v:g} V is outside {lo:g}…{hi:g} V")
-    ramp_n = ramp_samples(spec.duration, max(spec.n_points, 1), fs)
     if spec.duration * fs < spec.n_points or spec.n_points < 2:
         raise ValueError("Sweep too short for the requested number of points")
+    ramp_n = ramp_samples(spec.duration, spec.n_points, fs)
     b = (spec.v_to - spec.v_from) / ramp_n
     pre = spec.v_from + 0.5 * b
     builder = ProgramBuilder(list(start), start)
@@ -218,6 +322,7 @@ def build_sweep(
     return Plan(program, np.array([w]), ramp_n)
 
 
+# -- repeated line -------------------------------------------------------------------------
 def build_line(
     spec: ScanSpec,
     start: dict[str, float],
@@ -226,37 +331,57 @@ def build_line(
     max_slew: float,
     limits: dict[str, tuple[float, float]],
 ) -> tuple[Program, Plan]:
-    """Endlessly repeated fast-axis line at the current slow position.
+    """Endlessly repeated fast-axis line through the current position.
 
     Returns ``(lead_in, periodic)``: a finite move to the line's pre-start,
     then a periodic program (regenerated by the hardware, so it can run
     forever with no software in the loop) whose window repeats every period.
+    Honors the scan's rotation and tilt.
     """
     fast = spec.fast
     if fast not in limits:
         raise ValueError(f"Axis {fast.upper()} is not configured")
     lo, hi = spec.fast_range
-    vmin, vmax = limits[fast]
-    if not (vmin - 1e-9 <= lo < hi <= vmax + 1e-9):
-        raise ValueError(f"{fast.upper()} range is outside {vmin:g}…{vmax:g} V")
+    if not lo < hi:
+        raise ValueError("Line range must be increasing")
     if spec.line_time * fs < spec.n_fast * (1 - 1e-9):
         raise ValueError("Line time too short for the requested pixels")
+    axes = list(start)
+    mapping = scan_map(spec, axes)
+    vstart = _to_virtual(mapping, axes, start)
     ramp_n = ramp_samples(spec.line_time, spec.n_fast, fs)
-    b, m, pre, end = _ramp(lo, hi, ramp_n, spec.overscan, vmin, vmax)
+    clip = (-np.inf, np.inf) if spec.rotated else limits[fast]
+    b, m, pre, end = _ramp(lo, hi, ramp_n, spec.overscan, *clip)
+    fly_slew = spec.flyback_slew if spec.flyback_slew > 0 else max_slew
 
-    lead = ProgramBuilder(list(start), start)
-    lead.smooth_to(move_samples({fast: pre - lead.pos[fast]}, max_slew, fs), **{fast: pre})
+    lead = ProgramBuilder(axes, vstart)
+    target = {fast: pre}
+    if mapping is not None and spec.tilt is not None and "z" in start:
+        target["z"] = float(start["z"])
+    lead.smooth_to(move_samples(_real_moves(mapping, axes, {a: v - lead.pos[a] for a, v in target.items()}),
+                                max_slew, fs), **target)
     lead.hold(int(round(max(spec.settle, 0.002) * fs)))
-    lead_prog = lead.build()
+    lead_prog = _finish(lead.build(), mapping)
 
-    body = ProgramBuilder(list(start), {**start, fast: pre})
+    body = ProgramBuilder(axes, dict(lead.pos))
     body.affine(m + ramp_n, fast, pre, b)
-    body.smooth_to(move_samples({fast: end - pre}, max_slew, fs, min_time=0.002), **{fast: pre})
+    body.smooth_to(move_samples(_real_moves(mapping, axes, {fast: end - pre}), fly_slew, fs,
+                                min_time=0.002), **{fast: pre})
     body.hold(int(round(max(spec.settle, 0.0) * fs)))
-    periodic = body.build(periodic=True)
+    periodic = _finish(body.build(periodic=True), mapping)
     _check_bounds(lead_prog, limits)
     _check_bounds(periodic, limits)
     return lead_prog, Plan(periodic, np.array([m]), ramp_n)
+
+
+# -- moves -------------------------------------------------------------------------------
+def _clip_targets(targets: dict[str, float], limits) -> dict[str, float]:
+    out = {}
+    for ax, v in targets.items():
+        if ax in limits:
+            lo, hi = limits[ax]
+            out[ax] = min(max(float(v), lo), hi)
+    return out
 
 
 def build_move(
@@ -266,13 +391,18 @@ def build_move(
     fs: float,
     max_slew: float,
     limits: dict[str, tuple[float, float]],
+    approach: dict[str, float] | None = None,
 ) -> Program:
+    """Smooth move to ``targets``. ``approach`` (axis → signed backlash in V)
+    first overshoots to ``target - backlash`` so the final motion always comes
+    from the same side, cancelling piezo hysteresis."""
     builder = ProgramBuilder(list(start), start)
-    clipped = {}
-    for ax, v in targets.items():
-        if ax in limits:
-            lo, hi = limits[ax]
-            clipped[ax] = min(max(float(v), lo), hi)
+    clipped = _clip_targets(targets, limits)
+    if approach:
+        pre = _clip_targets({a: clipped[a] - d for a, d in approach.items() if a in clipped}, limits)
+        if pre:
+            builder.smooth_to(move_samples({a: v - builder.pos[a] for a, v in pre.items()},
+                                           max_slew, fs), **pre)
     builder.smooth_to(move_samples({a: v - builder.pos[a] for a, v in clipped.items()},
                                    max_slew, fs), **clipped)
     builder.hold(int(0.005 * fs))
@@ -287,10 +417,67 @@ def build_hold(position: dict[str, float], n: int) -> Program:
     return builder.build(periodic=True)
 
 
+# -- signal generator ------------------------------------------------------------------------
+@dataclass(frozen=True)
+class WaveSpec:
+    axis: str = "x"
+    shape: str = "Sine"
+    amplitude: float = 0.5   # V, peak
+    frequency: float = 10.0  # Hz
+
+
+def build_wave(spec: WaveSpec, start: dict[str, float], *, fs: float, max_slew: float,
+               limits: dict[str, tuple[float, float]]) -> tuple[Program, Program]:
+    """``(lead_in, periodic)`` for a waveform centred on the axis' current value."""
+    ax, amp, f = spec.axis, abs(spec.amplitude), spec.frequency
+    if ax not in limits:
+        raise ValueError(f"Axis {ax.upper()} is not configured")
+    if f <= 0 or amp <= 0:
+        raise ValueError("Amplitude and frequency must be positive")
+    c = start[ax]
+    lo, hi = limits[ax]
+    if c - amp < lo - 1e-9 or c + amp > hi + 1e-9:
+        raise ValueError(f"{c:.3f} ± {amp:.3f} V leaves the safe window {lo:g}…{hi:g} V; "
+                         "move the axis or lower the amplitude")
+    n = int(round(fs / f))
+    if n < 16:
+        raise ValueError(f"{f:g} Hz is too fast for {fs:g} S/s")
+    peak = {"Sine": 2 * np.pi * f * amp, "Triangle": 4 * amp * f, "Square": 0.0}[spec.shape]
+    if peak > max_slew * 1.0001:
+        raise ValueError(f"Peak slew {peak:.0f} V/s exceeds the {max_slew:g} V/s limit; "
+                         "lower amplitude or frequency")
+    lead = ProgramBuilder(list(start), start)
+    body = ProgramBuilder(list(start), start)
+    if spec.shape == "Sine":
+        lead.hold(2)
+        body.sine(n, ax, amp)
+    elif spec.shape == "Triangle":
+        half = n // 2
+        lead.smooth_to(move_samples({ax: amp}, max_slew, fs), **{ax: c - amp})
+        body = ProgramBuilder(list(start), {**start, ax: c - amp})
+        body.affine(half, ax, c - amp, 2 * amp / half)
+        body.affine(n - half, ax, c + amp, -2 * amp / (n - half))
+    else:
+        tr = move_samples({ax: 2 * amp}, max_slew, fs, min_time=0.0005)
+        if 2 * tr >= n:
+            raise ValueError("Square edges (slew-limited) don't fit in the period; "
+                             "lower amplitude or frequency")
+        lead.smooth_to(move_samples({ax: amp}, max_slew, fs), **{ax: c - amp})
+        body = ProgramBuilder(list(start), {**start, ax: c - amp})
+        body.smooth_to(tr, **{ax: c + amp})
+        body.hold(n // 2 - tr)
+        body.smooth_to(tr, **{ax: c - amp})
+        body.hold(n - n // 2 - tr)
+    lead_p, body_p = lead.build(), body.build(periodic=True)
+    _check_bounds(lead_p, limits)
+    _check_bounds(body_p, limits)
+    return lead_p, body_p
+
+
 def raster_seconds(spec: ScanSpec, start: dict[str, float], *, fs: float, max_slew: float,
                    limits: dict[str, tuple[float, float]], z_settle: float,
                    run_overhead: float = 0.15) -> float:
-    """Estimated wall time for the whole scan (all slices)."""
+    """Estimated wall time for the whole scan (all slices); NaN if invalid."""
     try:
         if spec.is_stack:
             total = 0.0
@@ -304,5 +491,20 @@ def raster_seconds(spec: ScanSpec, start: dict[str, float], *, fs: float, max_sl
         plan = build_raster(spec, start, fs=fs, max_slew=max_slew, limits=limits,
                             post_samples=int(0.01 * fs))
         return plan.program.total / fs + run_overhead
-    except ValueError:
+    except (ValueError, np.linalg.LinAlgError):
         return float("nan")
+
+
+def check_scan(spec: ScanSpec, start: dict[str, float], *, fs: float, max_slew: float,
+               limits: dict[str, tuple[float, float]], z_settle: float) -> str | None:
+    """None if the scan can run, else the reason it can't."""
+    try:
+        values = spec.stack_values if spec.is_stack else (None,)
+        build_raster(spec, start, fs=fs, max_slew=max_slew, limits=limits,
+                     post_samples=int(0.01 * fs), stack_value=values[0], z_settle=z_settle)
+        if spec.is_stack and len(values) > 1:
+            build_raster(spec, start, fs=fs, max_slew=max_slew, limits=limits,
+                         post_samples=int(0.01 * fs), stack_value=values[-1], z_settle=z_settle)
+        return None
+    except (ValueError, np.linalg.LinAlgError) as exc:
+        return str(exc)

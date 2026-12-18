@@ -53,7 +53,7 @@ class ScanFile:
         a["spec"] = json.dumps(asdict(spec))
         a["fast_axis"], a["slow_axis"] = spec.fast, spec.slow
         a["fast_range_v"], a["slow_range_v"] = spec.fast_range, spec.slow_range
-        a["calibration_um_per_v"] = json.dumps(calibration)
+        a["calibration"] = json.dumps(calibration)
         a["sample_rate"] = sample_rate
         a["channels"] = json.dumps(list(channel_names))
         a["completed"] = False
@@ -81,14 +81,13 @@ def load_scan(path: str) -> dict:
         a = f.attrs
         names = json.loads(a["channels"])
         images = np.stack([f["images"][_safe(n)][...] for n in names])
-        spec = ScanSpec(**{k: tuple(v) if isinstance(v, list) else v
-                           for k, v in json.loads(a["spec"]).items()})
+        spec = ScanSpec.from_dict(json.loads(a["spec"]))
         return {
             "spec": spec,
             "names": names,
             "images": images,  # (n_channels, n_slices, n_slow, n_fast)
             "stack_values": f["stack_values"][...] if "stack_values" in f else None,
-            "calibration": json.loads(a["calibration_um_per_v"]),
+            "calibration": json.loads(a["calibration"]) if "calibration" in a else {},
             "completed": bool(a["completed"]),
             "created": str(a["created"]),
         }

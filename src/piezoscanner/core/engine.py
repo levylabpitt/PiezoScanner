@@ -31,10 +31,12 @@ from typing import Callable
 
 import numpy as np
 
+from .analysis import locate, peak_of, value_at  # noqa: F401 - peak_of re-exported
 from .binning import bin_mean
 from .config import AppConfig
 from .plans import (
-    ScanSpec, SweepSpec, build_hold, build_line, build_move, build_raster, build_sweep,
+    ScanSpec, SweepSpec, WaveSpec, build_hold, build_line, build_move, build_raster, build_sweep,
+    build_wave,
 )
 from .rig import Rig
 from .ringbuffer import RingBuffer
@@ -84,6 +86,15 @@ class ProfileEvent:
 
 
 @dataclass
+class SweepEvent:
+    axis: str
+    axis_values: np.ndarray
+    data: np.ndarray                 # (n_inputs, n_points)
+    target: float | None
+    tag: str
+
+
+@dataclass
 class ErrorEvent:
     message: str
 
@@ -109,6 +120,13 @@ class _Command:
 
 class _Stop(Exception):
     """Raised by a consumer to end a run early (not an error)."""
+
+
+class Aborted(Exception):
+    """The user stopped a compound operation."""
+
+    def __init__(self):
+        super().__init__("Stopped")
 
 
 class _WindowCutter:
@@ -214,6 +232,23 @@ class Engine:
     def line(self, spec: ScanSpec) -> Future:
         return self._submit("line", spec=spec)
 
+    def approach(self, **targets: float) -> Future:
+        """Move with hysteresis compensation: always arrive from below."""
+        return self._submit("move", targets=targets, approach=True)
+
+    def locate(self, spec: SweepSpec, channel: int, mode: str = "peak",
+               level: float | None = None, refine: bool = True) -> Future:
+        return self._submit("locate", spec=spec, channel=channel, mode=mode, level=level,
+                            refine=refine)
+
+    def optimize(self, channel: int, ranges: dict[str, float], mode: str = "peak",
+                 iterations: int = 3, duration: float = 0.3, level: float | None = None) -> Future:
+        return self._submit("optimize", channel=channel, ranges=ranges, mode=mode,
+                            iterations=iterations, duration=duration, level=level)
+
+    def generate(self, spec: WaveSpec) -> Future:
+        return self._submit("generate", spec=spec)
+
     def _submit(self, kind: str, **args) -> Future:
         cmd = _Command(kind, args)
         self._cmds.put(cmd)
@@ -239,10 +274,14 @@ class Engine:
                 handler = getattr(self, f"_do_{cmd.kind}")
                 result = handler(**cmd.args)
                 cmd.future.set_result(result)
+            except Aborted as exc:
+                cmd.future.set_exception(exc)
+                self._emit(InfoEvent(f"{cmd.kind.capitalize()} stopped"))
             except Exception as exc:  # noqa: BLE001 - surfaced to the GUI
                 cmd.future.set_exception(exc)
                 self._emit(ErrorEvent(f"{cmd.kind} failed: {exc}"))
-                traceback.print_exc()
+                if not isinstance(exc, ValueError):   # ValueError = rejected request, not a bug
+                    traceback.print_exc()
             finally:
                 self._abort.clear()
 
@@ -322,10 +361,15 @@ class Engine:
         return self.delay + abs(lag_n) + self._block + 64
 
     # -- operations --------------------------------------------------------------
-    def _do_move(self, targets: dict[str, float]) -> dict[str, float]:
+    def _backlash(self, axis: str) -> float:
+        lo, hi = self.limits[axis]
+        return 0.03 * (hi - lo)
+
+    def _do_move(self, targets: dict[str, float], approach: bool = False) -> dict[str, float]:
         self._set_state("moving")
         program = build_move(targets, self.position, fs=self.fs,
-                             max_slew=self.config.motion.max_slew, limits=self.limits)
+                             max_slew=self.config.motion.max_slew, limits=self.limits,
+                             approach={a: self._backlash(a) for a in targets} if approach else None)
         self._play(program)
         return dict(self.position)
 
@@ -360,8 +404,7 @@ class Engine:
             self._emit(SliceEvent(si, z, done=True))
         return ScanOutcome(done_lines == total_lines, done_lines, done_slices)
 
-    def _do_sweep(self, spec: SweepSpec) -> tuple[np.ndarray, np.ndarray]:
-        self._set_state("sweeping")
+    def _run_sweep(self, spec: SweepSpec) -> tuple[np.ndarray, np.ndarray]:
         plan = build_sweep(spec, self.position, fs=self.fs, max_slew=self.config.motion.max_slew,
                            limits=self.limits, post_samples=self._post())
         result: list[np.ndarray] = []
@@ -369,8 +412,78 @@ class Engine:
                                self.delay, lambda k, px: result.append(px))
         completed = self._play(plan.program, consumer=cutter.feed)
         if not (completed and result):
-            raise RuntimeError("Sweep aborted")
+            raise Aborted()
         return spec.axis_values(), result[0]
+
+    def _do_sweep(self, spec: SweepSpec) -> tuple[np.ndarray, np.ndarray]:
+        self._set_state("sweeping")
+        xs, data = self._run_sweep(spec)
+        self._emit(SweepEvent(spec.axis, xs, data, None, "Sweep"))
+        return xs, data
+
+    def _do_locate(self, spec: SweepSpec, channel: int, mode: str, level: float | None,
+                   refine: bool) -> float | None:
+        self._set_state("sweeping")
+        xs, data = self._run_sweep(spec)
+        target = locate(xs, data[channel], mode, level)
+        self._emit(SweepEvent(spec.axis, xs, data, target, "Coarse" if refine else "Sweep"))
+        if refine and target is not None:
+            lo, hi = self.limits[spec.axis]
+            half = 0.1 * abs(spec.v_to - spec.v_from)
+            fine = SweepSpec(spec.axis, max(lo, target - half), min(hi, target + half),
+                             spec.n_points, spec.duration, spec.settle)
+            xs, data = self._run_sweep(fine)
+            t2 = locate(xs, data[channel], mode, level)
+            self._emit(SweepEvent(spec.axis, xs, data, t2, "Fine"))
+            target = t2 if t2 is not None else target
+        return target
+
+    def _do_optimize(self, channel: int, ranges: dict[str, float], mode: str, iterations: int,
+                     duration: float, level: float | None) -> dict:
+        """Iterated 1D sweeps with a shrinking range; each axis ends with a
+        hysteresis-compensated approach to its optimum."""
+        self._set_state("optimizing")
+        half = {a: abs(r) for a, r in ranges.items() if a in self.limits and r > 0}
+        if not half:
+            raise ValueError("Nothing to optimize: choose at least one axis")
+        value = float("nan")
+        n = int(min(400, max(16, duration * self.fs // 4)))
+        for it in range(iterations):
+            for ax, h in half.items():
+                if self._abort.is_set():
+                    raise Aborted()
+                lo, hi = self.limits[ax]
+                c = self.position[ax]
+                a, b = max(lo, c - h), min(hi, c + h)
+                if b - a < 1e-6:
+                    continue
+                xs, data = self._run_sweep(SweepSpec(ax, a, b, n, duration, settle=0.01))
+                target = locate(xs, data[channel], mode, level)
+                self._emit(SweepEvent(ax, xs, data, target,
+                                      f"Optimize {ax.upper()} · {it + 1}/{iterations}"))
+                if target is None:
+                    target = c
+                else:
+                    value = value_at(xs, data[channel], target)
+                self._set_state("optimizing")
+                self._play(build_move({ax: target}, self.position, fs=self.fs,
+                                      max_slew=self.config.motion.max_slew, limits=self.limits,
+                                      approach={ax: min(self._backlash(ax), (b - a) / 2)}))
+                if self._abort.is_set():
+                    raise Aborted()
+            half = {a: h * 0.5 for a, h in half.items()}
+        return {"position": dict(self.position), "value": value}
+
+    def _do_generate(self, spec: WaveSpec) -> None:
+        self._set_state("generating")
+        centre = self.position[spec.axis]
+        lead, body = build_wave(spec, self.position, fs=self.fs,
+                                max_slew=self.config.motion.max_slew, limits=self.limits)
+        if self._play(lead):
+            self._play(body, continuous=True)
+        self._abort.clear()
+        self._play(build_move({spec.axis: centre}, self.position, fs=self.fs,
+                              max_slew=self.config.motion.max_slew, limits=self.limits))
 
     def _do_line(self, spec: ScanSpec) -> int:
         self._set_state("line")
@@ -404,18 +517,3 @@ class Engine:
         return count
 
 
-def peak_of(axis_values: np.ndarray, signal: np.ndarray) -> float:
-    """Sub-sample peak position: parabola through the max and its neighbours,
-    after light smoothing (robust against single-pixel noise)."""
-    s = np.asarray(signal, dtype=float)
-    if s.size >= 7:
-        k = np.ones(5) / 5
-        s = np.convolve(np.pad(s, 2, mode="edge"), k, mode="valid")
-    i = int(np.argmax(s))
-    if 0 < i < s.size - 1:
-        a, b, c = s[i - 1], s[i], s[i + 1]
-        denom = a - 2 * b + c
-        frac = 0.5 * (a - c) / denom if denom != 0 else 0.0
-        step = axis_values[1] - axis_values[0]
-        return float(axis_values[i] + np.clip(frac, -1, 1) * step)
-    return float(axis_values[i])

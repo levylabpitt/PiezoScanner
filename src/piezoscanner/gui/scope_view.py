@@ -9,19 +9,27 @@
 Inputs plot on the left axis, commanded outputs (delay-aligned to the inputs)
 on the right. The readout shows mean and σ of the first visible input over the
 window -- the number to maximise when aligning a reflection signal.
+
+The **Outputs** strip (toggle) sets every output while watching, and drives a
+slew-checked signal generator (sine / triangle / square about the current
+value) on any output.
 """
 
 from __future__ import annotations
 
 import numpy as np
 import pyqtgraph as pg
-from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
-    QComboBox, QDoubleSpinBox, QHBoxLayout, QLabel, QSpinBox, QToolButton, QVBoxLayout, QWidget,
+    QComboBox, QDoubleSpinBox, QHBoxLayout, QLabel, QPushButton, QSpinBox, QToolButton, QVBoxLayout,
+    QWidget,
 )
 
+from ..core.plans import WAVE_SHAPES, WaveSpec
 from ..core.ringbuffer import RingBuffer
 from . import theme
+from .sidebar import fmt_spin
+from .units import Units
 
 TIMEBASES = (("1 ms", 1e-3), ("5 ms", 5e-3), ("10 ms", 0.01), ("20 ms", 0.02), ("50 ms", 0.05),
              ("100 ms", 0.1), ("200 ms", 0.2), ("500 ms", 0.5), ("1 s", 1.0), ("2 s", 2.0),
@@ -38,8 +46,13 @@ def _fmt_v(v: float) -> str:
 
 
 class ScopeView(QWidget):
+    move_requested = pyqtSignal(str, float)          # axis, volts
+    generate_requested = pyqtSignal(object)          # WaveSpec (volts)
+    stop_requested = pyqtSignal()
+
     def __init__(self, ring: RingBuffer, names: list[str], n_inputs: int, fs: float,
-                 calibration: dict[str, float], dark: bool, parent=None):
+                 units: Units, axes: list[str], limits: dict[str, tuple[float, float]],
+                 dark: bool, parent=None):
         super().__init__(parent)
         self.setObjectName("pane")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
@@ -47,7 +60,11 @@ class ScopeView(QWidget):
         self.names = names
         self.n_inputs = n_inputs
         self.fs = fs
-        self.calibration = calibration
+        self.units = units
+        self.axes = list(axes)
+        self.limits = limits
+        self._position: dict[str, float] = {}
+        self._generating = False
         self._avg: np.ndarray | None = None
         self._avg_n = 0
         self._profile = None
@@ -117,7 +134,15 @@ class ScopeView(QWidget):
         for w in self._trig_widgets:
             ctl.addWidget(w)
         ctl.addStretch(1)
+        self.btn_outputs = QToolButton()
+        self.btn_outputs.setText("Outputs")
+        self.btn_outputs.setCheckable(True)
+        self.btn_outputs.setToolTip("Set outputs and run the signal generator while watching")
+        ctl.addWidget(self.btn_outputs)
         lay.addLayout(ctl)
+        self._build_outputs(lay)
+        self.btn_outputs.toggled.connect(self.out_strip.setVisible)
+        self.out_strip.setVisible(False)
 
         self.plot = pg.PlotWidget()
         pi = self.plot.getPlotItem()
@@ -151,6 +176,100 @@ class ScopeView(QWidget):
         self._timer.timeout.connect(self.refresh)
         self._timer.start()
 
+    # -- outputs strip ------------------------------------------------------------------
+    def _build_outputs(self, lay) -> None:
+        self.out_strip = QWidget()
+        row = QHBoxLayout(self.out_strip)
+        row.setContentsMargins(0, 0, 0, 0)
+        self.out_spin: dict[str, QDoubleSpinBox] = {}
+        for a in self.axes:
+            lab = QLabel(a.upper())
+            lab.setProperty("readout", True)
+            sp = QDoubleSpinBox()
+            sp.setKeyboardTracking(False)
+            sp.setAlignment(Qt.AlignmentFlag.AlignRight)
+            sp.setMinimumWidth(110)
+            sp.setToolTip(f"{a.upper()} output: type a value and press Enter to move")
+            sp.editingFinished.connect(lambda a=a, sp=sp: self.move_requested.emit(
+                a, self.units.volts(a, sp.value())))
+            row.addWidget(lab)
+            row.addWidget(sp)
+            self.out_spin[a] = sp
+        sep = QLabel("│")
+        sep.setProperty("muted", True)
+        row.addWidget(sep)
+        self.gen_axis = QComboBox()
+        self.gen_axis.addItems([a.upper() for a in self.axes])
+        self.gen_axis.setToolTip("Generator output (oscillates about its current value)")
+        self.gen_shape = QComboBox()
+        self.gen_shape.addItems(WAVE_SHAPES)
+        self.gen_amp = QDoubleSpinBox()
+        self.gen_amp.setKeyboardTracking(False)
+        self.gen_amp.setPrefix("± ")
+        self.gen_amp.setToolTip("Peak amplitude")
+        self._amp_v = 0.1
+        self.gen_amp.valueChanged.connect(
+            lambda v: setattr(self, "_amp_v", self.units.span_volts(self._gen_axis(), v)))
+        self.gen_freq = QDoubleSpinBox()
+        self.gen_freq.setRange(0.01, 5000)
+        self.gen_freq.setDecimals(2)
+        self.gen_freq.setValue(10.0)
+        self.gen_freq.setSuffix(" Hz")
+        self.gen_freq.setKeyboardTracking(False)
+        self.btn_gen = QPushButton("Generate")
+        self.btn_gen.setToolTip("Start / stop. Peak slew is checked against the configured limit; "
+                                "the output returns to its centre on stop.")
+        self.btn_gen.clicked.connect(self._gen_clicked)
+        self.gen_axis.currentIndexChanged.connect(lambda _i: self.refresh_units())
+        for w in (QLabel("Generator"), self.gen_axis, self.gen_shape, self.gen_amp, self.gen_freq,
+                  self.btn_gen):
+            row.addWidget(w)
+        row.addStretch(1)
+        lay.addWidget(self.out_strip)
+        self.refresh_units()
+
+    def _gen_axis(self) -> str:
+        return self.gen_axis.currentText().lower()
+
+    def _gen_clicked(self) -> None:
+        if self._generating:
+            self.stop_requested.emit()
+            return
+        self.generate_requested.emit(WaveSpec(self._gen_axis(), self.gen_shape.currentText(),
+                                              self._amp_v, self.gen_freq.value()))
+
+    def refresh_units(self) -> None:
+        u = self.units
+        for a, sp in self.out_spin.items():
+            lo, hi = u.travel(a, self.limits)
+            fmt_spin(sp, u.unit(a), u.decimals(a), lo, hi)
+        if self.axes:
+            a = self._gen_axis()
+            lo, hi = self.limits[a]
+            fmt_spin(self.gen_amp, u.unit(a), u.decimals(a), 10 ** -u.decimals(a),
+                     u.per_volt(a) * (hi - lo) / 2)
+            self.gen_amp.blockSignals(True)
+            self.gen_amp.setValue(self._amp_v * u.per_volt(a))
+            self.gen_amp.blockSignals(False)
+        self.set_position(self._position)
+        if self.mode.currentText() == "Profile" and self._profile is not None:
+            self.plot.getPlotItem().setLabel("bottom", u.label(self._profile.axis))
+
+    def set_position(self, pos: dict[str, float]) -> None:
+        self._position = dict(pos)
+        for a, sp in self.out_spin.items():
+            if a in pos and not sp.hasFocus():
+                sp.blockSignals(True)
+                sp.setValue(self.units.disp(a, pos[a]))
+                sp.blockSignals(False)
+
+    def set_busy(self, state: str) -> None:
+        self._generating = state == "generating"
+        self.btn_gen.setText("Stop" if self._generating else "Generate")
+        self.btn_gen.setEnabled(state in ("idle", "generating"))
+        for sp in self.out_spin.values():
+            sp.setEnabled(state == "idle")
+
     # -- settings ------------------------------------------------------------------
     def set_theme(self, dark: bool) -> None:
         theme.style_plot(self.plot, self.plot.getPlotItem(), dark)
@@ -159,7 +278,10 @@ class ScopeView(QWidget):
         return {"mode": self.mode.currentText(), "timebase": self.timebase.currentText(),
                 "trig_src": self.trig_src.currentText(), "trig_level": self.trig_level.value(),
                 "trig_edge": self.trig_edge.currentText(), "avg": self.avg.value(),
-                "channels": [b.isChecked() for b in self.chips]}
+                "channels": [b.isChecked() for b in self.chips],
+                "outputs": self.btn_outputs.isChecked(), "gen_axis": self.gen_axis.currentText(),
+                "gen_shape": self.gen_shape.currentText(), "gen_amp_v": self._amp_v,
+                "gen_freq": self.gen_freq.value()}
 
     def restore(self, s: dict) -> None:
         try:
@@ -172,6 +294,13 @@ class ScopeView(QWidget):
             self.avg.setValue(int(s.get("avg", 1)))
             for b, on in zip(self.chips, s.get("channels", [])):
                 b.setChecked(bool(on))
+            self.btn_outputs.setChecked(bool(s.get("outputs", False)))
+            if s.get("gen_axis") in [a.upper() for a in self.axes]:
+                self.gen_axis.setCurrentText(s["gen_axis"])
+            self.gen_shape.setCurrentText(s.get("gen_shape", "Sine"))
+            self._amp_v = float(s.get("gen_amp_v", 0.1))
+            self.gen_freq.setValue(float(s.get("gen_freq", 10.0)))
+            self.refresh_units()
         except Exception:  # noqa: BLE001 - stale settings never block startup
             pass
 
@@ -181,7 +310,8 @@ class ScopeView(QWidget):
         self.timebase.setVisible(mode != "Profile")
         pi = self.plot.getPlotItem()
         if mode == "Profile":
-            pi.setLabel("bottom", "Position", units="µm")
+            axis = self._profile.axis if self._profile is not None else "x"
+            pi.setLabel("bottom", self.units.label(axis) if axis in self.limits else "Position")
         else:
             pi.setLabel("bottom", "Time", units="s")
         for i, c in enumerate(self.curves):
@@ -201,6 +331,10 @@ class ScopeView(QWidget):
         self._avg_n = 0
 
     def set_profile(self, event) -> None:
+        if self._profile is None or self._profile.axis != event.axis:
+            self._profile = event
+            if self.mode.currentText() == "Profile":
+                self.plot.getPlotItem().setLabel("bottom", self.units.label(event.axis))
         self._profile = event
 
     # -- drawing -------------------------------------------------------------------------
@@ -258,7 +392,7 @@ class ScopeView(QWidget):
         ev = self._profile
         if ev is None:
             return
-        x = ev.axis_values * self.calibration.get(ev.axis, 1.0)
+        x = self.units.disp(ev.axis, np.asarray(ev.axis_values))
         for i in range(self.n_inputs):
             if self.chips[i].isChecked() and i < ev.pixels.shape[0]:
                 self.curves[i].setData(x, ev.pixels[i])

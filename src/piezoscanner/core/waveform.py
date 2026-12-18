@@ -13,6 +13,11 @@ Two segment shapes are enough for everything:
 - ``SMOOTH``: quintic rest-to-rest move from ``v0`` to ``v1``. Monotonic, so it
   never overshoots the endpoints (bounds stay provable), with zero velocity and
   acceleration at both ends -- no step to ring the piezo.
+- ``SINE``: one full period ``a + b*sin(2*pi*i/n)`` (signal generator only).
+
+:func:`map_program` applies an affine map across axes (scan rotation, tilt
+following) exactly: a linear combination of segments sharing one shape is a
+segment of that shape, so mapped programs stay lazy and provably bounded.
 """
 
 from __future__ import annotations
@@ -23,6 +28,7 @@ import numpy as np
 
 AFFINE = 0
 SMOOTH = 1
+SINE = 2
 
 # Peak velocity of the quintic smoothstep relative to the average velocity.
 SMOOTH_PEAK = 1.875
@@ -75,8 +81,11 @@ class Program:
             ns = self.segments[s].n
             for ax in range(len(self.axes)):
                 a, b = self._a[s, ax], self._b[s, ax]
-                if self._kinds[s, ax] == AFFINE:
+                k = self._kinds[s, ax]
+                if k == AFFINE:
                     out[ax, lo:hi] = a + b * i
+                elif k == SINE:
+                    out[ax, lo:hi] = a + b * np.sin(2.0 * np.pi * i / ns)
                 else:
                     u = (i + 1.0) / ns
                     out[ax, lo:hi] = a + (b - a) * (u * u * u * (10.0 + u * (-15.0 + 6.0 * u)))
@@ -93,8 +102,10 @@ class Program:
         """Exact per-axis min/max over the whole program (no evaluation)."""
         n = np.array([s.n for s in self.segments], dtype=np.float64)[:, None]
         affine = self._kinds == AFFINE
-        first = np.where(affine, self._a, self._a)
-        last = np.where(affine, self._a + self._b * (n - 1), self._b)
+        sine = self._kinds == SINE
+        first = np.where(sine, self._a - np.abs(self._b), self._a)
+        last = np.where(affine, self._a + self._b * (n - 1),
+                        np.where(sine, self._a + np.abs(self._b), self._b))
         lo = np.minimum(first, last).min(axis=0)
         hi = np.maximum(first, last).max(axis=0)
         return {a: (float(lo[i]), float(hi[i])) for i, a in enumerate(self.axes)}
@@ -138,6 +149,20 @@ class ProgramBuilder:
     def affine(self, n: int, axis: str, a: float, b: float) -> int:
         return self._append(n, {axis: (AFFINE, float(a), float(b))})
 
+    def sine(self, n: int, axis: str, amplitude: float) -> int:
+        """One period around the axis' current value (others hold)."""
+        start = self.length
+        spec = {axis: (SINE, self.pos[axis], float(amplitude))}
+        kinds, a, b = [], [], []
+        for ax in self.axes:
+            k, va, vb = spec.get(ax, (AFFINE, self.pos[ax], 0.0))
+            kinds.append(k)
+            a.append(va)
+            b.append(vb)
+        self.segments.append(Segment(n, tuple(kinds), tuple(a), tuple(b)))
+        self.length += n
+        return start
+
     def build(self, periodic: bool = False) -> Program:
         if not self.segments:
             self.hold(2)
@@ -150,3 +175,45 @@ def move_samples(distances: dict[str, float], max_slew: float, fs: float,
     worst = max((abs(d) for d in distances.values()), default=0.0)
     t = max(SMOOTH_PEAK * worst / max_slew, min_time)
     return max(int(np.ceil(t * fs)), 2)
+
+
+def map_program(program: Program, matrix: np.ndarray, offset: np.ndarray) -> Program:
+    """``out = matrix @ in + offset`` per sample, over ``program.axes``.
+
+    Per output axis and segment: all contributing inputs AFFINE → AFFINE;
+    SMOOTH inputs mixed only with holds → SMOOTH between mapped endpoints
+    (they share one shape function). Anything else is not produced by the
+    planners and is rejected.
+    """
+    m = np.asarray(matrix, dtype=float)
+    t = np.asarray(offset, dtype=float)
+    segs = []
+    for seg in program.segments:
+        k = np.array(seg.kinds)
+        a = np.array(seg.a)
+        b = np.array(seg.b)
+        kinds, na, nb = [], [], []
+        for j in range(len(program.axes)):
+            nz = np.flatnonzero(m[j] != 0.0)
+            if nz.size == 0:
+                kinds.append(AFFINE); na.append(float(t[j])); nb.append(0.0)
+                continue
+            kk = k[nz]
+            if np.all(kk == AFFINE):
+                kinds.append(AFFINE)
+                na.append(float(m[j, nz] @ a[nz] + t[j]))
+                nb.append(float(m[j, nz] @ b[nz]))
+            elif np.all((kk == SMOOTH) | ((kk == AFFINE) & (b[nz] == 0.0))):
+                start = a[nz]
+                end = np.where(kk == SMOOTH, b[nz], a[nz])
+                kinds.append(SMOOTH)
+                na.append(float(m[j, nz] @ start + t[j]))
+                nb.append(float(m[j, nz] @ end + t[j]))
+            elif nz.size == 1 and kk[0] == SINE:
+                kinds.append(SINE)
+                na.append(float(m[j, nz[0]] * a[nz[0]] + t[j]))
+                nb.append(float(m[j, nz[0]] * b[nz[0]]))
+            else:
+                raise ValueError("map_program: segment shapes cannot be combined")
+        segs.append(Segment(seg.n, tuple(kinds), tuple(na), tuple(nb)))
+    return Program(program.axes, segs, periodic=program.periodic)

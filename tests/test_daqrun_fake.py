@@ -145,7 +145,7 @@ def test_two_card_run_layout_and_sync(fake):
     cfg.inputs[2].enabled = True     # PXI1Slot3/ai0 -> AI on both cards
     plan = _plan(cfg)
     run = rigmod.DaqRun(fake, plan.program, {a: cfg.axes[a].channel for a in cfg.enabled_axes},
-                        cfg.enabled_inputs, fs=51200, ao_range=10, sync=True, continuous=False)
+                        cfg.enabled_inputs, fs=51200, ao_ranges={}, sync=True, continuous=False)
     ao = [t for t in FakeTask.log if t.ao_channels]
     ai = [t for t in FakeTask.log if t.ai_channels]
     assert len(ao) == 2 and len(ai) == 2                     # one task per device per direction
@@ -177,7 +177,7 @@ def test_long_program_streams(fake, monkeypatch):
     cfg = AppConfig()
     plan = _plan(cfg, n_slow=30)
     run = rigmod.DaqRun(fake, plan.program, {a: cfg.axes[a].channel for a in cfg.enabled_axes},
-                        cfg.enabled_inputs, fs=51200, ao_range=10, sync=True, continuous=False)
+                        cfg.enabled_inputs, fs=51200, ao_ranges={}, sync=True, continuous=False)
     master = [t for t in FakeTask.log if t.ao_channels][0]
     assert master.written == int(0.1 * 51200)
     assert master.out_stream.output_buf_size == int(0.1 * 51200)

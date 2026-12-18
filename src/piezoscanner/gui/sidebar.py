@@ -1,5 +1,9 @@
-"""Left control column: stage, scan, stack, run. Everything in µm; the main
-window converts to volts with each axis' calibration."""
+"""Left control column: stage, scan (presets, geometry, advanced), stack, run.
+
+Every field shows *display* units (calibrated or volts, see :class:`Units`);
+the main window converts to and from volts. The sidebar owns no state beyond
+its widgets.
+"""
 
 from __future__ import annotations
 
@@ -10,14 +14,13 @@ from PyQt6.QtWidgets import (
 )
 
 
-
 def _section(text: str) -> QLabel:
     lab = QLabel(text.upper())
     lab.setProperty("section", True)
     return lab
 
 
-def _dspin(lo: float, hi: float, val: float, dec: int = 2, suffix: str = " µm",
+def _dspin(lo: float = -1e9, hi: float = 1e9, val: float = 0.0, dec: int = 3, suffix: str = "",
            step: float = 1.0) -> QDoubleSpinBox:
     s = QDoubleSpinBox()
     s.setRange(lo, hi)
@@ -30,8 +33,18 @@ def _dspin(lo: float, hi: float, val: float, dec: int = 2, suffix: str = " µm",
     return s
 
 
+def fmt_spin(spin: QDoubleSpinBox, unit: str, decimals: int, lo: float, hi: float) -> None:
+    """Reconfigure a spin box for a unit without emitting valueChanged."""
+    spin.blockSignals(True)
+    spin.setDecimals(decimals)
+    spin.setRange(lo, hi)
+    spin.setSuffix(f" {unit}")
+    spin.setSingleStep(max((hi - lo) / 200, 10 ** -decimals))
+    spin.blockSignals(False)
+
+
 class Sidebar(QFrame):
-    goto_requested = pyqtSignal(str, float)       # axis, µm
+    goto_requested = pyqtSignal(str, float)       # axis, display value
     jog_requested = pyqtSignal(str, int)          # axis, ±1
     center_requested = pyqtSignal()
     params_changed = pyqtSignal()
@@ -40,12 +53,14 @@ class Sidebar(QFrame):
     stop_requested = pyqtSignal()
     line_toggled = pyqtSignal(bool)
     full_requested = pyqtSignal()
+    preset_selected = pyqtSignal(str)
+    preset_save = pyqtSignal()
+    preset_delete = pyqtSignal(str)
 
-    def __init__(self, axes: list[str], travel_um: dict[str, tuple[float, float]], parent=None):
+    def __init__(self, axes: list[str], parent=None):
         super().__init__(parent)
         self.setObjectName("sidebar")
-        self.axes = axes
-        self.travel = travel_um
+        self.axes = [a for a in axes if a in ("x", "y", "z")]
         self._busy = False
 
         outer = QVBoxLayout(self)
@@ -60,38 +75,37 @@ class Sidebar(QFrame):
         scroll.setWidget(body)
         outer.addWidget(scroll, 1)
 
-        # -- stage -------------------------------------------------------------------
+        # -- stage ---------------------------------------------------------------------
         lay.addWidget(_section("Stage"))
         grid = QGridLayout()
         grid.setHorizontalSpacing(8)
         self.pos_spin: dict[str, QDoubleSpinBox] = {}
-        self.pos_volts: dict[str, QLabel] = {}
-        for r, a in enumerate(axes):
-            lo, hi = travel_um[a]
+        self.pos_other: dict[str, QLabel] = {}
+        for r, a in enumerate(self.axes):
             name = QLabel(a.upper())
             name.setProperty("readout", True)
-            sp = _dspin(lo, hi, lo, dec=3, step=0.5)
+            sp = _dspin()
             sp.setToolTip(f"Type a position and press Enter to move {a.upper()}")
             sp.editingFinished.connect(lambda a=a, sp=sp: self.goto_requested.emit(a, sp.value()))
-            v = QLabel("0.000 V")
-            v.setProperty("muted", True)
-            v.setMinimumWidth(60)
+            other = QLabel()
+            other.setProperty("muted", True)
+            other.setMinimumWidth(74)
             minus, plus = QToolButton(), QToolButton()
             minus.setText("−")
             plus.setText("+")
-            minus.setAutoRepeat(True)
-            plus.setAutoRepeat(True)
-            minus.clicked.connect(lambda _=False, a=a: self.jog_requested.emit(a, -1))
-            plus.clicked.connect(lambda _=False, a=a: self.jog_requested.emit(a, +1))
-            for c, w in enumerate((name, sp, v, minus, plus)):
+            for b, sgn in ((minus, -1), (plus, 1)):
+                b.setAutoRepeat(True)
+                b.clicked.connect(lambda _=False, a=a, s=sgn: self.jog_requested.emit(a, s))
+            for c, w in enumerate((name, sp, other, minus, plus)):
                 grid.addWidget(w, r, c)
             self.pos_spin[a] = sp
-            self.pos_volts[a] = v
+            self.pos_other[a] = other
         grid.setColumnStretch(1, 1)
         lay.addLayout(grid)
         jog = QHBoxLayout()
-        self.jog_step = _dspin(0.001, 100, 1.0, dec=3, step=0.1)
-        self.jog_step.setToolTip("Jog step (± buttons, Ctrl+arrows, Ctrl+PgUp/PgDn)")
+        self.jog_step = _dspin(1e-6, 1e6, 1.0, dec=3, step=0.1)
+        self.jog_step.setToolTip("Jog step, in each axis' display unit "
+                                 "(± buttons, Ctrl+arrows, Ctrl+PgUp/PgDn)")
         btn_center = QPushButton("Center")
         btn_center.setToolTip("Move X and Y to the middle of their travel")
         btn_center.clicked.connect(self.center_requested)
@@ -100,8 +114,25 @@ class Sidebar(QFrame):
         jog.addWidget(btn_center)
         lay.addLayout(jog)
 
-        # -- scan ----------------------------------------------------------------------
+        # -- scan ----------------------------------------------------------------------------
         lay.addWidget(_section("Scan"))
+        pr = QHBoxLayout()
+        self.presets = QComboBox()
+        self.presets.setPlaceholderText("Presets")
+        self.presets.setToolTip("Saved scan settings (presets.yaml beside config.yaml)")
+        self.presets.textActivated.connect(self.preset_selected)
+        b_save, b_del = QToolButton(), QToolButton()
+        b_save.setText("Save")
+        b_save.setToolTip("Save the current scan settings as a preset")
+        b_del.setText("Delete")
+        b_save.clicked.connect(self.preset_save)
+        b_del.clicked.connect(lambda: self.presets.currentText() and
+                              self.preset_delete.emit(self.presets.currentText()))
+        pr.addWidget(self.presets, 1)
+        pr.addWidget(b_save)
+        pr.addWidget(b_del)
+        lay.addLayout(pr)
+
         plane_row = QHBoxLayout()
         self.plane_group = QButtonGroup(self)
         self.plane_buttons: dict[str, QToolButton] = {}
@@ -110,7 +141,7 @@ class Sidebar(QFrame):
             b.setText(p)
             b.setCheckable(True)
             b.setMinimumWidth(44)
-            b.setEnabled(all(c.lower() in axes for c in p))
+            b.setEnabled(all(c.lower() in self.axes for c in p))
             self.plane_group.addButton(b)
             self.plane_buttons[p] = b
             plane_row.addWidget(b)
@@ -128,39 +159,37 @@ class Sidebar(QFrame):
         self.lbl_fast, self.lbl_slow = QLabel("X"), QLabel("Y")
         for lab in (self.lbl_fast, self.lbl_slow):
             lab.setProperty("muted", True)
-        g.addWidget(QLabel(""), 0, 0)
         g.addWidget(self.lbl_fast, 0, 1, Qt.AlignmentFlag.AlignCenter)
         g.addWidget(self.lbl_slow, 0, 2, Qt.AlignmentFlag.AlignCenter)
-        self.center_fast = _dspin(-1e4, 1e4, 40)
-        self.center_slow = _dspin(-1e4, 1e4, 40)
-        self.size_fast = _dspin(0.01, 1e4, 20)
-        self.size_slow = _dspin(0.01, 1e4, 20)
-        self.px_fast = QSpinBox()
-        self.px_slow = QSpinBox()
+        self.center_fast, self.center_slow = _dspin(), _dspin()
+        self.size_fast, self.size_slow = _dspin(1e-9), _dspin(1e-9)
+        self.px_fast, self.px_slow = QSpinBox(), QSpinBox()
         for s in (self.px_fast, self.px_slow):
             s.setRange(2, 4096)
             s.setValue(128)
             s.setKeyboardTracking(False)
             s.setAlignment(Qt.AlignmentFlag.AlignRight)
-        g.addWidget(QLabel("Center"), 1, 0)
-        g.addWidget(self.center_fast, 1, 1)
-        g.addWidget(self.center_slow, 1, 2)
-        g.addWidget(QLabel("Size"), 2, 0)
-        g.addWidget(self.size_fast, 2, 1)
-        g.addWidget(self.size_slow, 2, 2)
-        g.addWidget(QLabel("Pixels"), 3, 0)
-        g.addWidget(self.px_fast, 3, 1)
-        g.addWidget(self.px_slow, 3, 2)
-        self.line_time = _dspin(0.1, 60_000, 50, dec=1, suffix=" ms", step=5)
+        self.angle = _dspin(-180, 180, 0.0, dec=2, suffix=" °", step=1)
+        self.angle.setToolTip("Rotation of the scan box (XY only), counter-clockwise, in the "
+                              "physical frame. Drag the round handle on the image too.")
+        self.line_time = _dspin(0.1, 600_000, 50, dec=1, suffix=" ms", step=5)
         self.line_time.setToolTip("Duration of the acquired part of each line")
-        g.addWidget(QLabel("Line"), 4, 0)
-        g.addWidget(self.line_time, 4, 1, 1, 2)
+        rows = (("Center", self.center_fast, self.center_slow), ("Size", self.size_fast, self.size_slow),
+                ("Pixels", self.px_fast, self.px_slow))
+        for r, (lab, a, b) in enumerate(rows, start=1):
+            g.addWidget(QLabel(lab), r, 0)
+            g.addWidget(a, r, 1)
+            g.addWidget(b, r, 2)
+        self.lbl_angle = QLabel("Angle")
+        g.addWidget(self.lbl_angle, 4, 0)
+        g.addWidget(self.angle, 4, 1)
+        g.addWidget(QLabel("Line"), 5, 0)
+        g.addWidget(self.line_time, 5, 1, 1, 2)
         g.setColumnStretch(1, 1)
         g.setColumnStretch(2, 1)
         lay.addLayout(g)
 
         self.btn_adv = QToolButton()
-        self.btn_adv.setText("▸ Timing")
         self.btn_adv.setCheckable(True)
         self.btn_adv.setStyleSheet("QToolButton, QToolButton:checked { border: none; "
                                    "background: transparent; }")
@@ -180,21 +209,29 @@ class Sidebar(QFrame):
         self.direction = QComboBox()
         self.direction.addItems(["Up", "Down"])
         self.direction.setToolTip("Slow-axis direction. The image orientation is the same either way.")
+        self.flyback = _dspin(0, 100_000, 0, dec=0, suffix=" V/s", step=10)
+        self.flyback.setSpecialValueText("auto")
+        self.flyback.setToolTip("Peak slew of the flyback. auto = the configured max slew. "
+                                "Lower is gentler (less ringing), higher is faster.")
+        self.follow = QCheckBox("Z follows surface plane")
+        self.follow.setToolTip("XY scans: Z tracks the fitted surface plane (Locate panel) so a "
+                               "tilted sample stays in focus. Z at the scan centre = current Z.")
+        self.follow.setEnabled(False)
         for r, (lab, w) in enumerate((("Settle", self.settle), ("Overscan", self.overscan),
-                                      ("Lag", self.lag), ("Slow axis", self.direction))):
+                                      ("Lag", self.lag), ("Slow axis", self.direction),
+                                      ("Flyback", self.flyback))):
             ga.addWidget(QLabel(lab), r, 0)
             ga.addWidget(w, r, 1)
-        self.adv.setVisible(False)
+        ga.addWidget(self.follow, 5, 0, 1, 2)
+        self._toggle_adv(False)
         lay.addWidget(self.adv)
 
-        # -- stack ------------------------------------------------------------------------
+        # -- stack ----------------------------------------------------------------------------
         self.stack_box = QWidget()
         gs = QGridLayout(self.stack_box)
         gs.setContentsMargins(0, 0, 0, 0)
         self.stack_on = QCheckBox("Z stack")
-        zlo, zhi = travel_um.get("z", (0.0, 1.0))
-        self.z_from = _dspin(zlo, zhi, zlo + 0.4 * (zhi - zlo))
-        self.z_to = _dspin(zlo, zhi, zlo + 0.6 * (zhi - zlo))
+        self.z_from, self.z_to = _dspin(), _dspin()
         self.z_steps = QSpinBox()
         self.z_steps.setRange(2, 1000)
         self.z_steps.setValue(11)
@@ -210,7 +247,6 @@ class Sidebar(QFrame):
         self.stack_on.toggled.connect(self._stack_toggled)
         self._stack_toggled(False)
         lay.addWidget(self.stack_box)
-        self.stack_box.setVisible("z" in axes)
 
         self.info = QLabel()
         self.info.setProperty("muted", True)
@@ -218,7 +254,7 @@ class Sidebar(QFrame):
         lay.addWidget(self.info)
         lay.addStretch(1)
 
-        # -- run (pinned at the bottom) ------------------------------------------------------
+        # -- run (pinned) --------------------------------------------------------------------------
         run = QWidget()
         rl = QVBoxLayout(run)
         rl.setContentsMargins(12, 8, 12, 12)
@@ -230,7 +266,7 @@ class Sidebar(QFrame):
         self.btn_line = QToolButton()
         self.btn_line.setText("Live line")
         self.btn_line.setCheckable(True)
-        self.btn_line.setToolTip("Repeat the fast-axis line at the stage's current slow position; "
+        self.btn_line.setToolTip("Repeat the fast-axis line through the stage's current position; "
                                  "watch it in Scope → Profile")
         self.btn_line.toggled.connect(self.line_toggled)
         row.addWidget(self.btn_start, 1)
@@ -246,40 +282,45 @@ class Sidebar(QFrame):
         rl.addWidget(self.eta)
         outer.addWidget(run)
 
-        for w in (self.center_fast, self.center_slow, self.size_fast, self.size_slow,
-                  self.line_time, self.settle, self.overscan, self.lag, self.z_from, self.z_to):
+        for w in (self.center_fast, self.center_slow, self.size_fast, self.size_slow, self.angle,
+                  self.line_time, self.settle, self.overscan, self.lag, self.flyback,
+                  self.z_from, self.z_to):
             w.valueChanged.connect(self._changed)
         for w in (self.px_fast, self.px_slow, self.z_steps):
             w.valueChanged.connect(self._changed)
         self.direction.currentIndexChanged.connect(self._changed)
         self.stack_on.toggled.connect(self._changed)
-        self.setMinimumWidth(300)
-        self.setMaximumWidth(380)
+        self.follow.toggled.connect(self._changed)
+        self._update_plane_widgets()
+        self.setMinimumWidth(322)
+        self.setMaximumWidth(390)
 
-    # -- helpers ---------------------------------------------------------------------------
+    # -- plane / sections ------------------------------------------------------------------------
     @property
     def plane(self) -> str:
         return self.plane_group.checkedButton().text()
 
     def _plane_clicked(self, plane: str) -> None:
-        self._update_plane_labels()
-        self.stack_box.setVisible(plane == "XY" and "z" in self.axes)
+        self._update_plane_widgets()
         self.plane_changed.emit(plane)
 
-    def _update_plane_labels(self) -> None:
+    def _update_plane_widgets(self) -> None:
         p = self.plane
         self.lbl_fast.setText(p[0])
         self.lbl_slow.setText(p[1])
+        xy = p == "XY"
+        self.angle.setVisible(xy)
+        self.lbl_angle.setVisible(xy)
+        self.stack_box.setVisible(xy and "z" in self.axes)
 
     def set_plane(self, plane: str) -> None:
         if plane in self.plane_buttons and self.plane_buttons[plane].isEnabled():
             self.plane_buttons[plane].setChecked(True)
-            self._update_plane_labels()
-            self.stack_box.setVisible(plane == "XY" and "z" in self.axes)
+            self._update_plane_widgets()
 
     def _toggle_adv(self, on: bool) -> None:
         self.adv.setVisible(on)
-        self.btn_adv.setText(("▾" if on else "▸") + " Timing")
+        self.btn_adv.setText(("▾" if on else "▸") + " Advanced")
 
     def _stack_toggled(self, on: bool) -> None:
         for w in self.stack_box.findChildren(QWidget):
@@ -295,37 +336,111 @@ class Sidebar(QFrame):
         else:
             self.start_requested.emit()
 
-    def set_region(self, center_fast, center_slow, size_fast, size_slow) -> None:
-        for w, v in ((self.center_fast, center_fast), (self.center_slow, center_slow),
-                     (self.size_fast, size_fast), (self.size_slow, size_slow)):
+    # -- units ---------------------------------------------------------------------------------------
+    def set_formats(self, fmt: dict[str, tuple[str, int, float, float]], plane_axes: tuple[str, str],
+                    jog_unit: str) -> None:
+        """``fmt[axis] = (unit, decimals, lo, hi)`` over the travel, in display units."""
+        for a, sp in self.pos_spin.items():
+            if a in fmt:
+                fmt_spin(sp, *fmt[a])
+        fast, slow = plane_axes
+        for spin, ax, is_size in ((self.center_fast, fast, False), (self.center_slow, slow, False),
+                                  (self.size_fast, fast, True), (self.size_slow, slow, True)):
+            unit, dec, lo, hi = fmt[ax]
+            if is_size:
+                fmt_spin(spin, unit, dec, 10 ** -dec, hi - lo)
+            else:
+                fmt_spin(spin, unit, dec, lo, hi)
+        if "z" in fmt:
+            for sp in (self.z_from, self.z_to):
+                fmt_spin(sp, *fmt["z"])
+        self.jog_step.blockSignals(True)
+        self.jog_step.setSuffix(f" {jog_unit}" if jog_unit else "")
+        self.jog_step.blockSignals(False)
+
+    # -- values (display units) -------------------------------------------------------------------------
+    def values(self) -> dict:
+        return {
+            "center": (self.center_fast.value(), self.center_slow.value()),
+            "size": (self.size_fast.value(), self.size_slow.value()),
+            "angle": self.angle.value(), "pixels": (self.px_fast.value(), self.px_slow.value()),
+            "line_ms": self.line_time.value(), "settle_ms": self.settle.value(),
+            "overscan_pct": self.overscan.value(), "lag_us": self.lag.value(),
+            "down": self.direction.currentIndex() == 1, "flyback": self.flyback.value(),
+            "follow": self.follow.isChecked(), "stack": self.stack_on.isChecked(),
+            "z": (self.z_from.value(), self.z_to.value()), "z_steps": self.z_steps.value(),
+        }
+
+    def set_values(self, v: dict) -> None:
+        pairs = ((self.center_fast, v["center"][0]), (self.center_slow, v["center"][1]),
+                 (self.size_fast, v["size"][0]), (self.size_slow, v["size"][1]),
+                 (self.angle, v["angle"]), (self.line_time, v["line_ms"]),
+                 (self.settle, v["settle_ms"]), (self.overscan, v["overscan_pct"]),
+                 (self.lag, v["lag_us"]), (self.flyback, v["flyback"]),
+                 (self.z_from, v["z"][0]), (self.z_to, v["z"][1]),
+                 (self.px_fast, int(v["pixels"][0])), (self.px_slow, int(v["pixels"][1])),
+                 (self.z_steps, int(v["z_steps"])))
+        for w, val in pairs:
             w.blockSignals(True)
-            w.setValue(v)
+            w.setValue(val)
+            w.blockSignals(False)
+        for w in (self.direction, self.follow, self.stack_on):
+            w.blockSignals(True)
+        self.direction.setCurrentIndex(1 if v["down"] else 0)
+        self.follow.setChecked(bool(v["follow"]) and self.follow.isEnabled())
+        self.stack_on.setChecked(bool(v["stack"]))
+        for w in (self.direction, self.follow, self.stack_on):
+            w.blockSignals(False)
+        self._stack_toggled(self.stack_on.isChecked())
+        self.params_changed.emit()
+
+    def set_region(self, center_fast, center_slow, size_fast, size_slow, angle=None) -> None:
+        pairs = [(self.center_fast, center_fast), (self.center_slow, center_slow),
+                 (self.size_fast, size_fast), (self.size_slow, size_slow)]
+        if angle is not None:
+            pairs.append((self.angle, angle))
+        for w, val in pairs:
+            w.blockSignals(True)
+            w.setValue(val)
             w.blockSignals(False)
         self.params_changed.emit()
 
-    def set_position(self, pos_um: dict[str, float], pos_v: dict[str, float]) -> None:
+    def set_position(self, disp: dict[str, float], other: dict[str, str]) -> None:
         for a, sp in self.pos_spin.items():
-            if a in pos_um and not sp.hasFocus():
+            if a in disp and not sp.hasFocus():
                 sp.blockSignals(True)
-                sp.setValue(pos_um[a])
+                sp.setValue(disp[a])
                 sp.blockSignals(False)
-            if a in pos_v:
-                self.pos_volts[a].setText(f"{pos_v[a]:.4f} V")
+            if a in other:
+                self.pos_other[a].setText(other[a])
 
+    def set_presets(self, names: list[str], current: str = "") -> None:
+        self.presets.blockSignals(True)
+        self.presets.clear()
+        self.presets.addItems(names)
+        self.presets.setCurrentIndex(names.index(current) if current in names else -1)
+        self.presets.blockSignals(False)
+
+    def set_follow_available(self, available: bool) -> None:
+        self.follow.setEnabled(available)
+        if not available:
+            self.follow.setChecked(False)
+
+    # -- state ---------------------------------------------------------------------------------------------
     def set_mode(self, state: str) -> None:
-        """Reflect the engine state: lock what must not change mid-operation."""
         scanning = state == "scanning"
         line = state == "line"
+        other = state in ("sweeping", "optimizing", "generating")
         self._busy = scanning
         self.btn_start.setText("Stop" if scanning else "Start scan")
         self.btn_start.setObjectName("dangerAction" if scanning else "primaryAction")
         self.btn_start.style().unpolish(self.btn_start)
         self.btn_start.style().polish(self.btn_start)
-        self.btn_start.setEnabled(not line)
+        self.btn_start.setEnabled(not (line or other))
         self.btn_line.blockSignals(True)
         self.btn_line.setChecked(line)
         self.btn_line.blockSignals(False)
-        self.btn_line.setEnabled(not scanning)
+        self.btn_line.setEnabled(not (scanning or other))
         for b in self.plane_buttons.values():
             b.setDisabled(scanning or not all(c.lower() in self.axes for c in b.text()))
         if not scanning:
@@ -336,40 +451,12 @@ class Sidebar(QFrame):
         self.info.setStyleSheet("" if ok else "color: #e5484d;")
         self.btn_start.setEnabled(ok or self._busy)
 
-    # -- persistence -----------------------------------------------------------------------------
-    def state(self) -> dict:
-        return {
-            "plane": self.plane, "center_fast": self.center_fast.value(),
-            "center_slow": self.center_slow.value(), "size_fast": self.size_fast.value(),
-            "size_slow": self.size_slow.value(), "px_fast": self.px_fast.value(),
-            "px_slow": self.px_slow.value(), "line_ms": self.line_time.value(),
-            "settle_ms": self.settle.value(), "overscan": self.overscan.value(),
-            "lag_us": self.lag.value(), "down": self.direction.currentIndex(),
-            "stack": self.stack_on.isChecked(), "z_from": self.z_from.value(),
-            "z_to": self.z_to.value(), "z_steps": self.z_steps.value(),
-            "jog": self.jog_step.value(), "adv": self.btn_adv.isChecked(),
-        }
+    def ui_state(self) -> dict:
+        return {"jog": self.jog_step.value(), "adv": self.btn_adv.isChecked()}
 
-    def restore(self, s: dict) -> None:
-        def f(key, w, cast=float):
-            if key in s:
-                try:
-                    w.blockSignals(True)
-                    w.setValue(cast(s[key]))
-                finally:
-                    w.blockSignals(False)
+    def restore_ui(self, s: dict) -> None:
         try:
-            self.set_plane(str(s.get("plane", "XY")))
-            for k, w in (("center_fast", self.center_fast), ("center_slow", self.center_slow),
-                         ("size_fast", self.size_fast), ("size_slow", self.size_slow),
-                         ("line_ms", self.line_time), ("settle_ms", self.settle),
-                         ("overscan", self.overscan), ("lag_us", self.lag), ("z_from", self.z_from),
-                         ("z_to", self.z_to), ("jog", self.jog_step)):
-                f(k, w)
-            for k, w in (("px_fast", self.px_fast), ("px_slow", self.px_slow), ("z_steps", self.z_steps)):
-                f(k, w, int)
-            self.direction.setCurrentIndex(int(s.get("down", 0)))
-            self.stack_on.setChecked(str(s.get("stack", False)).lower() in ("true", "1"))
-            self.btn_adv.setChecked(str(s.get("adv", False)).lower() in ("true", "1"))
-        except Exception:  # noqa: BLE001 - stale settings never block startup
+            self.jog_step.setValue(float(s.get("jog", 1.0)))
+            self.btn_adv.setChecked(bool(s.get("adv", False)))
+        except (TypeError, ValueError):
             pass

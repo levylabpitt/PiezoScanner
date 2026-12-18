@@ -23,6 +23,7 @@ AI_DELAY = 370e-6      # s, roughly its AI group delay at 51.2 kS/s
 MECH_LAG = 150e-6      # s, unreported stage lag (what the Lag setting fixes)
 FOCUS_Z_UM = 40.0      # focal plane position
 FOCUS_WIDTH_UM = 6.0
+STAGE_UM_PER_V = 8.0   # the simulated stage's true calibration, whatever the profile says
 
 
 def _smoothstep(e0: float, e1: float, x: np.ndarray) -> np.ndarray:
@@ -118,7 +119,7 @@ class SimRig(Rig):
         for i in config.inputs:
             if i.channel not in self.ai_channels:
                 self.ai_channels.append(i.channel)
-        self.calibration = {a: config.profile(a).calibration_um_per_v for a in config.enabled_axes}
+        self.calibration = {a: STAGE_UM_PER_V for a in ("x", "y", "z")}
         self.info = ["Simulator: " + ", ".join(config.daq.devices) + " (PXIe-4461 model)"]
 
     def open_run(self, program: Program, ao_map: dict[str, str],

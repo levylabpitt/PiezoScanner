@@ -12,7 +12,7 @@ from PyQt6.QtCore import QObject, QTimer, pyqtSignal
 
 from ..core.engine import (
     Engine, ErrorEvent, InfoEvent, LineEvent, PositionEvent, ProfileEvent, ProgressEvent,
-    SliceEvent, StateEvent,
+    SliceEvent, StateEvent, SweepEvent,
 )
 
 FRAME_MS = 30
@@ -25,6 +25,7 @@ class EngineBridge(QObject):
     slice_event = pyqtSignal(object)        # SliceEvent
     progress = pyqtSignal(float)
     profile = pyqtSignal(object)            # latest ProfileEvent of the frame
+    sweep = pyqtSignal(object)              # SweepEvent
     error = pyqtSignal(str)
     info = pyqtSignal(str)
 
@@ -70,6 +71,8 @@ class EngineBridge(QObject):
                     self.state_changed.emit(e.state)
                 elif isinstance(e, SliceEvent):
                     self.slice_event.emit(e)
+                elif isinstance(e, SweepEvent):
+                    self.sweep.emit(e)
                 elif isinstance(e, ErrorEvent):
                     self.error.emit(e.message)
                 elif isinstance(e, InfoEvent):

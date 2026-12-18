@@ -79,7 +79,7 @@ def device_of(physical: str) -> str:
 
 class DaqRun(Run):
     def __init__(self, nidaqmx: Any, program: Program, ao_map: dict[str, str],
-                 inputs: Sequence[InputConfig], *, fs: float, ao_range: float,
+                 inputs: Sequence[InputConfig], *, fs: float, ao_ranges: dict[str, float],
                  sync: bool, continuous: bool):
         from nidaqmx.constants import AcquisitionType, Coupling, RegenerationMode
         from nidaqmx.stream_readers import AnalogMultiChannelReader
@@ -110,8 +110,8 @@ class DaqRun(Run):
                 if dev not in self._ao:
                     self._ao[dev] = nidaqmx.Task()
                     self._ao_rows[dev] = []
-                ch = self._ao[dev].ao_channels.add_ao_voltage_chan(
-                    phys, min_val=-ao_range, max_val=ao_range)
+                r = float(ao_ranges.get(axis, 10.0))
+                ch = self._ao[dev].ao_channels.add_ao_voltage_chan(phys, min_val=-r, max_val=r)
                 _maintain_value(ch)
                 self._ao_rows[dev].append(row)
             for row, inp in enumerate(inputs):
@@ -331,10 +331,10 @@ class DaqRig(Rig):
     def _probe_rate(self, requested: float) -> float:
         from nidaqmx.constants import AcquisitionType
 
-        chan = self._cfg.axes[self._cfg.enabled_axes[0]].channel
+        axis = self._cfg.axes[self._cfg.enabled_axes[0]]
         with self._nidaqmx.Task() as task:
-            task.ao_channels.add_ao_voltage_chan(chan, min_val=-self._cfg.daq.ao_range,
-                                                 max_val=self._cfg.daq.ao_range)
+            task.ao_channels.add_ao_voltage_chan(axis.channel, min_val=-axis.range,
+                                                 max_val=axis.range)
             task.timing.cfg_samp_clk_timing(rate=requested, sample_mode=AcquisitionType.FINITE,
                                             samps_per_chan=2)
             actual = float(task.timing.samp_clk_rate)
@@ -345,7 +345,8 @@ class DaqRig(Rig):
     def open_run(self, program: Program, ao_map: dict[str, str],
                  inputs: Sequence[InputConfig], continuous: bool) -> Run:
         return DaqRun(self._nidaqmx, program, ao_map, inputs, fs=self.sample_rate,
-                      ao_range=self._cfg.daq.ao_range, sync=self._cfg.daq.sync,
+                      ao_ranges={a: self._cfg.axes[a].range for a in self._cfg.enabled_axes},
+                      sync=self._cfg.daq.sync,
                       continuous=continuous)
 
 

@@ -1,20 +1,29 @@
-"""Live image area: one pane per enabled input, physical units (µm).
+"""Live image area: one pane per enabled input, in display units.
 
 Each pane overlays the stage's full travel (outline), the scan region (a
-draggable/resizable rectangle -- the scan settings follow it) and the current
-stage position (crosshair). Double-click moves the stage there. Contrast and
-colour map live in the histogram strip beside each image.
+draggable, resizable, rotatable box: the scan settings follow it) and the
+current stage position (crosshair). Double-click moves the stage there.
+
+Geometry is a :class:`Frame`: the display coordinates of the image's origin
+corner and of the ends of its fast and slow edges. That one description
+covers plain, rotated and (volts display of unequal axes) sheared scans, for
+the image transform, the region box and hover read-out alike.
 """
 
 from __future__ import annotations
 
+import math
+from dataclasses import dataclass
+
 import numpy as np
 import pyqtgraph as pg
-from PyQt6.QtCore import QRectF, Qt, pyqtSignal
+from PyQt6.QtCore import QPointF, QRectF, Qt, pyqtSignal
+from PyQt6.QtGui import QTransform
 from PyQt6.QtWidgets import (
     QComboBox, QGridLayout, QHBoxLayout, QLabel, QSlider, QToolButton, QVBoxLayout, QWidget,
 )
 
+from ..core.analysis import level_image
 from . import theme
 
 pg.setConfigOptions(imageAxisOrder="row-major", antialias=False)
@@ -43,8 +52,44 @@ def robust_levels(data: np.ndarray) -> tuple[float, float] | None:
     return float(lo), float(hi)
 
 
+@dataclass(frozen=True)
+class Frame:
+    """Display coordinates of the image corner ``o`` and its edges' ends."""
+
+    o: tuple[float, float]
+    ex: tuple[float, float]   # end of the fast edge (o + fast extent)
+    ey: tuple[float, float]   # end of the slow edge (o + slow extent)
+
+    @classmethod
+    def rect(cls, r: QRectF) -> "Frame":
+        return cls((r.left(), r.top()), (r.right(), r.top()), (r.left(), r.bottom()))
+
+    def transform(self, nx: int, ny: int) -> QTransform:
+        """Image pixel coordinates (col, row) → display."""
+        (ox, oy), (ax, ay), (bx, by) = self.o, self.ex, self.ey
+        return QTransform((ax - ox) / nx, (ay - oy) / nx, (bx - ox) / ny, (by - oy) / ny, ox, oy)
+
+    @property
+    def width(self) -> float:
+        return math.hypot(self.ex[0] - self.o[0], self.ex[1] - self.o[1])
+
+    @property
+    def height(self) -> float:
+        return math.hypot(self.ey[0] - self.o[0], self.ey[1] - self.o[1])
+
+    @property
+    def angle(self) -> float:
+        """Direction of the fast edge in display, degrees."""
+        return math.degrees(math.atan2(self.ex[1] - self.o[1], self.ex[0] - self.o[0]))
+
+    def bounds(self) -> QRectF:
+        xs = [self.o[0], self.ex[0], self.ey[0], self.ex[0] + self.ey[0] - self.o[0]]
+        ys = [self.o[1], self.ex[1], self.ey[1], self.ex[1] + self.ey[1] - self.o[1]]
+        return QRectF(min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys))
+
+
 class ChannelImage(QWidget):
-    region_edited = pyqtSignal(QRectF)       # µm (fast, slow)
+    region_edited = pyqtSignal(float, float, float, float, float)   # cx, cy, w, h, angle (display)
     move_requested = pyqtSignal(float, float)
     hovered = pyqtSignal(str)
 
@@ -53,8 +98,11 @@ class ChannelImage(QWidget):
         self.name = name
         self.auto = True
         self._data: np.ndarray | None = None
-        self._rect = QRectF(0, 0, 1, 1)
+        self._frame = Frame.rect(QRectF(0, 0, 1, 1))
+        self._inv: QTransform | None = None
+        self._units = ("", "")
         self._quiet = False
+        self._rotatable = True
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -82,6 +130,7 @@ class ChannelImage(QWidget):
                           handlePen=pg.mkPen(theme.ACCENT), movable=True, rotatable=False)
         for corner, anchor in (((0, 0), (1, 1)), ((1, 1), (0, 0)), ((0, 1), (1, 0)), ((1, 0), (0, 1))):
             self.roi.addScaleHandle(corner, anchor)
+        self._rot_handle = self.roi.addRotateHandle([1, 0.5], [0.5, 0.5])
         self.roi.setZValue(20)
         self.roi.sigRegionChangeFinished.connect(self._roi_done)
         self.plot.addItem(self.roi)
@@ -106,19 +155,28 @@ class ChannelImage(QWidget):
     def set_cmap(self, name: str) -> None:
         self.hist.gradient.setColorMap(colormap(name))
 
-    def set_axes(self, fast: str, slow: str, travel: QRectF) -> None:
-        self.plot.setLabel("bottom", f"{fast.upper()}", units="µm")
-        self.plot.setLabel("left", f"{slow.upper()}", units="µm")
+    def set_axes(self, fast_label: str, slow_label: str, travel: QRectF, units: tuple[str, str],
+                 lock_aspect: bool, refit: bool = True) -> None:
+        # Plain text labels: pyqtgraph's SI prefixing would turn "µm" into "kµm".
+        self.plot.setLabel("bottom", fast_label)
+        self.plot.setLabel("left", slow_label)
+        self._units = units
+        self.plot.setAspectLocked(lock_aspect)
         self.travel.setRect(travel)
         span = max(travel.width(), travel.height())
         self.plot.setLimits(maxXRange=4 * span, maxYRange=4 * span,
                             minXRange=span * 1e-4, minYRange=span * 1e-4)
-        self.plot.setRange(travel, padding=0.02)
+        if refit:
+            self.plot.setRange(travel, padding=0.02)
+
+    def set_rotatable(self, on: bool) -> None:
+        self._rotatable = on
+        self._rot_handle.setVisible(on and self.roi.translatable)
 
     # -- data --------------------------------------------------------------------
-    def set_image(self, data: np.ndarray, rect: QRectF) -> None:
+    def set_image(self, data: np.ndarray, frame: Frame) -> None:
         self._data = data
-        self._rect = rect
+        self._frame = frame
         if not np.isfinite(data).any():
             self.img.clear()
             return
@@ -129,11 +187,15 @@ class ChannelImage(QWidget):
             self.hist.setLevels(*levels)
         else:
             self.img.setImage(data, autoLevels=False)
-        self.img.setRect(rect)
+        tr = frame.transform(data.shape[1], data.shape[0])
+        self.img.setTransform(tr)
+        inv, ok = tr.inverted()
+        self._inv = inv if ok else None
         self._quiet = False
 
     def clear(self) -> None:
         self._data = None
+        self._inv = None
         self.img.clear()
 
     def _user_levels(self) -> None:
@@ -143,43 +205,50 @@ class ChannelImage(QWidget):
     def autoscale(self) -> None:
         self.auto = True
         if self._data is not None:
-            self.set_image(self._data, self._rect)
+            self.set_image(self._data, self._frame)
 
     # -- overlays ----------------------------------------------------------------
-    def set_region(self, rect: QRectF) -> None:
+    def set_region(self, frame: Frame) -> None:
         self._quiet = True
-        self.roi.setPos((rect.left(), rect.top()), finish=False)
-        self.roi.setSize((rect.width(), rect.height()), finish=False)
+        self.roi.setPos(frame.o, finish=False)
+        self.roi.setSize((frame.width, frame.height), finish=False)
+        self.roi.setAngle(frame.angle, finish=False)
         self._quiet = False
 
     def set_region_editable(self, editable: bool) -> None:
         self.roi.translatable = editable
         for h in self.roi.getHandles():
             h.setVisible(editable)
+        self._rot_handle.setVisible(editable and self._rotatable)
 
-    def set_marker(self, fast_um: float | None, slow_um: float | None) -> None:
-        if fast_um is None or slow_um is None:
+    def set_marker(self, fast: float | None, slow: float | None) -> None:
+        if fast is None or slow is None:
             self.marker.setData([], [])
         else:
-            self.marker.setData([fast_um], [slow_um])
+            self.marker.setData([fast], [slow])
 
     def _roi_done(self) -> None:
         if self._quiet:
             return
-        p, s = self.roi.pos(), self.roi.size()
-        self.region_edited.emit(QRectF(p.x(), p.y(), s.x(), s.y()))
+        p, s, a = self.roi.pos(), self.roi.size(), self.roi.angle()
+        th = math.radians(a)
+        c, sn = math.cos(th), math.sin(th)
+        cx = p.x() + c * s.x() / 2 - sn * s.y() / 2
+        cy = p.y() + sn * s.x() / 2 + c * s.y() / 2
+        self.region_edited.emit(cx, cy, s.x(), s.y(), a)
 
     def _mouse_moved(self, pos) -> None:
         if not self.plot.sceneBoundingRect().contains(pos):
             return
         pt = self.plot.vb.mapSceneToView(pos)
-        text = f"{pt.x():8.3f}, {pt.y():8.3f} µm"
-        d, r = self._data, self._rect
-        if d is not None and r.width() > 0 and r.height() > 0:
-            col = int((pt.x() - r.left()) / r.width() * d.shape[1])
-            row = int((pt.y() - r.top()) / r.height() * d.shape[0])
+        uf, us = self._units
+        text = f"{pt.x():9.4g} {uf}, {pt.y():9.4g} {us}"
+        d = self._data
+        if d is not None and self._inv is not None:
+            q = self._inv.map(QPointF(pt.x(), pt.y()))
+            col, row = int(math.floor(q.x())), int(math.floor(q.y()))
             if 0 <= row < d.shape[0] and 0 <= col < d.shape[1] and np.isfinite(d[row, col]):
-                text += f"   {self.name}: {d[row, col]:.5g} V"
+                text += f"   {self.name}: {d[row, col]:.5g}"
         self.hovered.emit(text)
 
     def _mouse_clicked(self, ev) -> None:
@@ -190,7 +259,7 @@ class ChannelImage(QWidget):
 
 
 class ImageArea(QWidget):
-    region_edited = pyqtSignal(QRectF)
+    region_edited = pyqtSignal(float, float, float, float, float)
     move_requested = pyqtSignal(float, float)
     hovered = pyqtSignal(str)
 
@@ -202,7 +271,7 @@ class ImageArea(QWidget):
         self.views: list[ChannelImage] = []
         self.stack: np.ndarray | None = None        # (n_ch, n_slices, ny, nx)
         self.stack_labels: list[str] = []
-        self.rect = QRectF(0, 0, 1, 1)
+        self.frame = Frame.rect(QRectF(0, 0, 1, 1))
         self.slice = 0
         self._follow = True
         self._dirty = False
@@ -218,6 +287,12 @@ class ImageArea(QWidget):
         self.btn_auto.setText("Auto contrast")
         self.btn_auto.setToolTip("Rescale contrast to the 0.5–99.5 % range of every image")
         self.btn_auto.clicked.connect(self.autoscale)
+        self.btn_level = QToolButton()
+        self.btn_level.setText("Level")
+        self.btn_level.setCheckable(True)
+        self.btn_level.setToolTip("Subtract the best-fit plane from the displayed image "
+                                  "(display only; files keep raw data)")
+        self.btn_level.toggled.connect(self._level_toggled)
         self.btn_fit = QToolButton()
         self.btn_fit.setText("Fit")
         self.btn_fit.setToolTip("Zoom to the image / the full stage travel (toggles)")
@@ -228,9 +303,8 @@ class ImageArea(QWidget):
         self.slider = QSlider(Qt.Orientation.Horizontal)
         self.slider.setMaximumWidth(260)
         self.slider.valueChanged.connect(self._slider_moved)
-        bar.addWidget(self.cmap)
-        bar.addWidget(self.btn_auto)
-        bar.addWidget(self.btn_fit)
+        for w in (self.cmap, self.btn_auto, self.btn_level, self.btn_fit):
+            bar.addWidget(w)
         bar.addStretch(1)
         bar.addWidget(self.slice_label)
         bar.addWidget(self.slider)
@@ -255,7 +329,7 @@ class ImageArea(QWidget):
         for i, n in enumerate(names):
             v = ChannelImage(n, self._dark)
             v.set_cmap(self.cmap.currentText())
-            v.region_edited.connect(self._region_from_view)
+            v.region_edited.connect(self.region_edited)
             v.move_requested.connect(self.move_requested)
             v.hovered.connect(self.hovered)
             self.grid.addWidget(v, i // cols, i % cols)
@@ -264,9 +338,14 @@ class ImageArea(QWidget):
             v.plot.setXLink(self.views[0].plot)
             v.plot.setYLink(self.views[0].plot)
 
-    def set_axes(self, fast: str, slow: str, travel: QRectF) -> None:
+    def set_axes(self, fast_label: str, slow_label: str, travel: QRectF, units: tuple[str, str],
+                 lock_aspect: bool, refit: bool = True) -> None:
         for v in self.views:
-            v.set_axes(fast, slow, travel)
+            v.set_axes(fast_label, slow_label, travel, units, lock_aspect, refit)
+
+    def set_rotatable(self, on: bool) -> None:
+        for v in self.views:
+            v.set_rotatable(on)
 
     def set_theme(self, dark: bool) -> None:
         self._dark = dark
@@ -278,16 +357,24 @@ class ImageArea(QWidget):
             self.cmap.setCurrentText(name)
 
     # -- data ------------------------------------------------------------------------
-    def begin(self, stack: np.ndarray, rect: QRectF, labels: list[str]) -> None:
+    def begin(self, stack: np.ndarray, frame: Frame, labels: list[str]) -> None:
         """Show a (possibly still empty) stack; rows fill in via :meth:`mark_dirty`."""
         self.stack = stack
-        self.rect = rect
+        self.frame = frame
         self.stack_labels = labels
         self.slice = 0
         self._follow = True
         for v in self.views:
             v.auto = True
         self._set_stack_controls(stack.shape[1])
+        self._dirty = True
+
+    def set_frame(self, frame: Frame, labels: list[str] | None = None) -> None:
+        """Re-place the current image (e.g. after a units change)."""
+        self.frame = frame
+        if labels is not None:
+            self.stack_labels = labels
+            self._update_slice_label()
         self._dirty = True
 
     def mark_dirty(self, live_slice: int | None = None) -> None:
@@ -303,30 +390,33 @@ class ImageArea(QWidget):
         if not self._dirty or self.stack is None:
             return
         self._dirty = False
+        level = self.btn_level.isChecked()
         for i, v in enumerate(self.views):
             if i < self.stack.shape[0]:
-                v.set_image(self.stack[i, self.slice], self.rect)
+                img = self.stack[i, self.slice]
+                v.set_image(level_image(img) if level else img, self.frame)
+
+    def _level_toggled(self, _on: bool) -> None:
+        for v in self.views:
+            v.auto = True
+        self._dirty = True
 
     def autoscale(self) -> None:
         for v in self.views:
             v.autoscale()
 
     # -- overlays ------------------------------------------------------------------------
-    def set_region(self, rect: QRectF) -> None:
+    def set_region(self, frame: Frame) -> None:
         for v in self.views:
-            v.set_region(rect)
+            v.set_region(frame)
 
     def set_region_editable(self, editable: bool) -> None:
         for v in self.views:
             v.set_region_editable(editable)
 
-    def set_marker(self, fast_um, slow_um) -> None:
+    def set_marker(self, fast, slow) -> None:
         for v in self.views:
-            v.set_marker(fast_um, slow_um)
-
-    def _region_from_view(self, rect: QRectF) -> None:
-        self.set_region(rect)
-        self.region_edited.emit(rect)
+            v.set_marker(fast, slow)
 
     # -- stack navigation ------------------------------------------------------------------
     def _set_stack_controls(self, n: int) -> None:
@@ -358,6 +448,6 @@ class ImageArea(QWidget):
         if not self.views:
             return
         to_image = self._fit_image_next and self.stack is not None
-        rect = self.rect if to_image else self.views[0].travel.rect()
+        rect = self.frame.bounds() if to_image else self.views[0].travel.rect()
         self.views[0].plot.setRange(rect, padding=0.02)
         self._fit_image_next = not to_image
